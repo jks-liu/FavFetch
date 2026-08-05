@@ -1,0 +1,9 @@
+{
+  "id": "bilibili",
+  "name": "Bilibili",
+  "site": "bilibili.com",
+  "collection_url": "https://space.bilibili.com/0/favlist",
+  "enabled": true,
+  "builtin": true,
+  "description": "Sync videos from your Bilibili favorites"
+}

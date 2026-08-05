@@ -1,0 +1,9 @@
+{
+  "id": "youtube",
+  "name": "YouTube",
+  "site": "youtube.com",
+  "collection_url": "https://www.youtube.com/playlist?list=LL",
+  "enabled": true,
+  "builtin": true,
+  "description": "Sync videos in your YouTube Likes playlist"
+}

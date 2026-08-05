@@ -1,0 +1,14 @@
+{
+  "name": "favfetch",
+  "private": true,
+  "version": "0.1.3",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "check:frontend": "node --check src/app.js"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0"
+  }
+}
