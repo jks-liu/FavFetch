@@ -63,7 +63,8 @@
         </section>
 
         <section id="plugins-view" class="view">
-          <div class="section-heading"><div><h2 data-i18n="pluginsTitle">站点插件</h2><p class="muted" data-i18n="pluginsSubtitle">每个插件负责读取一个站点的收藏列表。</p></div><div class="heading-actions"><button class="secondary-button" id="reload-plugins"><span>↻</span><span data-i18n="refresh">刷新</span></button><button class="primary-button" id="add-plugin"><span>＋</span><span data-i18n="addPlugin">添加插件</span></button></div></div>
+          <div class="section-heading"><div><h2 data-i18n="pluginsTitle">站点插件</h2><p class="muted" data-i18n="pluginsSubtitle">每个插件可以管理多个收藏来源。</p></div><div class="heading-actions"><button class="secondary-button" id="reload-plugins"><span>↻</span><span data-i18n="refresh">刷新</span></button><button class="primary-button" id="add-plugin"><span>＋</span><span data-i18n="addPlugin">添加插件</span></button></div></div>
+          <div id="plugin-action-message" class="message" hidden></div>
           <div id="plugin-list" class="plugin-list"></div>
           <div class="plugin-note"><span>ⓘ</span><span data-i18n="pluginNote">自定义插件以 JSON 文件放入应用数据目录的 plugins 文件夹，重启或刷新后即可使用。</span></div>
         </section>
@@ -73,7 +74,6 @@
           <form id="settings-form" class="settings-form">
             <label><span data-i18n="language">界面语言</span><select id="language"><option value="zh-CN">简体中文</option><option value="en-US">English</option></select></label>
             <label><span data-i18n="downloadDir">下载目录</span><input id="download-dir" type="text" placeholder="D:\\Videos\\FavFetch" /></label>
-            <label><span data-i18n="cookieBrowser">Cookie 浏览器</span><select id="cookie-browser"><option value="chrome">Chrome</option><option value="edge">Edge</option><option value="firefox">Firefox</option><option value="brave">Brave</option><option value="chromium">Chromium</option><option value="opera">Opera</option><option value="vivaldi">Vivaldi</option><option value="whale">Whale</option><option value="safari">Safari</option><option value="none">不使用 Cookie</option></select><small data-i18n="cookieHelp">使用已登录浏览器的 Cookie 读取私人收藏。浏览器需要完全退出后才能读取。</small></label>
             <label><span data-i18n="proxy">代理</span><input id="proxy" type="text" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" /><small data-i18n="proxyHelp">留空表示直连，支持 http、https 和 socks5。</small></label>
             <label><span data-i18n="interval">自动同步间隔（分钟）</span><input id="interval" type="number" min="1" max="10080" step="1" /></label>
             <label class="check-row"><input id="auto-download" type="checkbox" /><span><strong data-i18n="autoDownload">自动下载新收藏</strong><small data-i18n="autoDownloadHelp">同步发现新视频后立即在后台下载。</small></span></label>
@@ -84,14 +84,25 @@
       </main>
     </div>
     <dialog id="plugin-dialog">
-      <form id="plugin-form" method="dialog">
-        <div class="dialog-heading"><h3 id="plugin-dialog-title" data-i18n="addPlugin">添加插件</h3><button class="dialog-close" value="cancel" aria-label="Close">×</button></div>
+      <form id="plugin-form" novalidate>
+        <div class="dialog-heading"><h3 id="plugin-dialog-title" data-i18n="addPlugin">添加插件</h3><button type="button" class="dialog-close" id="close-plugin-dialog" aria-label="Close">×</button></div>
         <label><span data-i18n="pluginId">插件 ID</span><input id="plugin-id" required pattern="[A-Za-z0-9_-]+" placeholder="example-site" /></label>
         <label><span data-i18n="pluginName">名称</span><input id="plugin-name" required placeholder="Example Video" /></label>
         <label><span data-i18n="pluginSite">站点域名</span><input id="plugin-site" required placeholder="video.example.com" /></label>
-        <label><span data-i18n="collectionUrl">收藏列表 URL</span><input id="plugin-url" type="url" required placeholder="https://video.example.com/me/favorites" /></label>
+        <label><span data-i18n="loginUrl">登录页面 URL</span><input id="plugin-login-url" type="url" placeholder="https://video.example.com/" /><small data-i18n="loginUrlHelp">应用会在独立登录窗口中保存这个站点的登录状态。</small></label>
+        <label class="check-row"><input id="plugin-proxy" type="checkbox" /><span><strong data-i18n="useSettingsProxy">使用设置中的代理</strong><small data-i18n="pluginProxyHelp">使用设置页中配置的代理；关闭后该站点直连。</small></span></label>
         <label><span data-i18n="description">说明</span><input id="plugin-description" /></label>
-        <div class="dialog-actions"><button class="secondary-button" value="cancel" data-i18n="cancel">取消</button><button class="primary-button" id="save-plugin" value="default"><span>✓</span><span data-i18n="save">保存设置</span></button></div>
+        <section class="cookie-panel">
+          <div class="source-section-heading"><div><strong data-i18n="saveCookies">保存 Cookie</strong><span id="plugin-cookie-status" class="cookie-state missing" data-i18n="cookiesMissing">尚未保存 Cookie</span></div><div class="dialog-inline-actions"><button type="button" class="secondary-button" id="plugin-login"><span>↗</span><span data-i18n="login">打开登录</span></button><button type="button" class="secondary-button" id="plugin-save-cookie"><span>▣</span><span data-i18n="saveCookies">保存 Cookie</span></button></div></div>
+          <small id="plugin-cookie-help" data-i18n="cookieHelp">先在独立窗口完成登录，再点击“保存 Cookie”。Cookie 文件只保存在本机应用数据目录。</small>
+        </section>
+        <section class="source-section">
+          <div class="source-section-heading"><div><strong data-i18n="sources">收藏来源</strong><small data-i18n="sourcesHelp">一个插件可以添加多个地址；每个来源都可以单独启用或停用。</small></div><button type="button" class="secondary-button" id="add-source"><span>＋</span><span data-i18n="addSource">添加来源</span></button></div>
+          <div id="source-list"></div>
+        </section>
+        <button type="button" class="secondary-button import-button" id="plugin-import-bilibili"><span>⇩</span><span data-i18n="importFolders">导入全部收藏夹</span></button>
+        <div id="plugin-message" class="message" hidden></div>
+        <div class="dialog-actions"><button type="button" class="secondary-button" id="cancel-plugin" data-i18n="cancel">取消</button><button type="submit" class="primary-button" id="save-plugin"><span>✓</span><span data-i18n="save">保存设置</span></button></div>
       </form>
     </dialog>
     <script src="app.js"></script>

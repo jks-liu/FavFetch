@@ -1,9 +1,12 @@
 {
+  "schema_version": 2,
   "id": "bilibili",
   "name": "Bilibili",
   "site": "bilibili.com",
-  "collection_url": "https://space.bilibili.com/0/favlist",
+  "description": "Sync videos from your Bilibili favorites",
   "enabled": true,
-  "builtin": true,
-  "description": "Sync videos from your Bilibili favorites"
+  "proxy": true,
+  "login_url": "https://space.bilibili.com/",
+  "sources": [],
+  "builtin": true
 }

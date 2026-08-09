@@ -1,9 +1,20 @@
 {
+  "schema_version": 2,
   "id": "youtube",
   "name": "YouTube",
   "site": "youtube.com",
-  "collection_url": "https://www.youtube.com/playlist?list=LL",
+  "description": "Sync videos in your YouTube Likes playlist",
   "enabled": true,
-  "builtin": true,
-  "description": "Sync videos in your YouTube Likes playlist"
+  "proxy": true,
+  "login_url": "https://www.youtube.com/",
+  "sources": [
+    {
+      "id": "youtube-likes",
+      "name": "Liked videos",
+      "enabled": true,
+      "adapter": "yt-dlp",
+      "url": "https://www.youtube.com/playlist?list=LL"
+    }
+  ],
+  "builtin": true
 }
