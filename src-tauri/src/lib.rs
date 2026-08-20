@@ -1,16 +1,20 @@
+use log::{Level, LevelFilter, Log, Metadata, Record};
 use reqwest::Client;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{
     collections::HashSet,
-    fs,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Output, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use thiserror::Error;
@@ -21,6 +25,8 @@ const CONFIG_FILE: &str = "config.json";
 const TASKS_FILE: &str = "tasks.json";
 const PLUGIN_SCHEMA_VERSION: u32 = 2;
 const COOKIE_DIRECTORY: &str = "cookies";
+const LOG_DIRECTORY: &str = "logs";
+const LOG_FILE: &str = "favfetch.log";
 const WEBVIEW_DIRECTORY: &str = "webviews";
 const AUTH_LABEL_PREFIX: &str = "auth-";
 const BILIBILI_LOGIN_URL: &str = "https://space.bilibili.com/";
@@ -30,10 +36,28 @@ fn default_auto_download() -> bool {
     true
 }
 
+fn default_log_level() -> String {
+    "info".into()
+}
+
+fn default_sync_on_start() -> bool {
+    false
+}
+
+fn default_api_rate_limit_ms() -> u64 {
+    1000
+}
+
+fn default_download_rate_limit_kbps() -> u64 {
+    0
+}
+
 #[derive(Debug, Error)]
 enum AppError {
     #[error("{0}")]
     Message(String),
+    #[error("Download canceled")]
+    Canceled,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
@@ -59,6 +83,14 @@ pub struct AppConfig {
     pub yt_dlp_path: String,
     #[serde(default = "default_auto_download")]
     pub auto_download: bool,
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
+    #[serde(default = "default_sync_on_start")]
+    pub sync_on_start: bool,
+    #[serde(default = "default_api_rate_limit_ms")]
+    pub api_rate_limit_ms: u64,
+    #[serde(default = "default_download_rate_limit_kbps")]
+    pub download_rate_limit_kbps: u64,
     pub enabled_plugins: Vec<String>,
 }
 
@@ -76,6 +108,10 @@ impl Default for AppConfig {
             proxy: String::new(),
             yt_dlp_path: "yt-dlp".into(),
             auto_download: true,
+            log_level: default_log_level(),
+            sync_on_start: default_sync_on_start(),
+            api_rate_limit_ms: default_api_rate_limit_ms(),
+            download_rate_limit_kbps: default_download_rate_limit_kbps(),
             enabled_plugins: vec!["youtube".into()],
         }
     }
@@ -115,6 +151,12 @@ pub struct VideoItem {
     pub title: String,
     pub url: String,
     pub plugin_id: String,
+    #[serde(default)]
+    pub site: String,
+    #[serde(default)]
+    pub source_id: String,
+    #[serde(default)]
+    pub source_name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -124,6 +166,7 @@ pub enum TaskStatus {
     Downloading,
     Completed,
     Failed,
+    Canceled,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -132,6 +175,8 @@ pub struct DownloadTask {
     pub video: VideoItem,
     pub status: TaskStatus,
     pub error: Option<String>,
+    #[serde(default)]
+    pub force_overwrite: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -143,12 +188,123 @@ pub struct SyncResult {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct SyncStatus {
+    pub active: bool,
+    pub next_sync_at: Option<u64>,
+}
+
 pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub plugins: Mutex<Vec<PluginInfo>>,
     pub tasks: Mutex<Vec<DownloadTask>>,
     pub worker_running: AtomicBool,
+    pub sync_schedule_active: AtomicBool,
+    pub next_sync_at: Mutex<Option<SystemTime>>,
+    pub cancel_requested: Mutex<HashSet<String>>,
     pub app_data_dir: PathBuf,
+    logger: FileLogger,
+}
+
+#[derive(Clone)]
+struct FileLogger {
+    inner: Arc<FileLoggerInner>,
+}
+
+struct FileLoggerInner {
+    file: Mutex<File>,
+    level: AtomicU8,
+}
+
+fn log_level_rank(level: Level) -> u8 {
+    match level {
+        Level::Error => 1,
+        Level::Warn => 2,
+        Level::Info => 3,
+        Level::Debug => 4,
+        Level::Trace => 5,
+    }
+}
+
+fn log_filter_rank(level: LevelFilter) -> u8 {
+    match level {
+        LevelFilter::Off => 0,
+        LevelFilter::Error => 1,
+        LevelFilter::Warn => 2,
+        LevelFilter::Info => 3,
+        LevelFilter::Debug => 4,
+        LevelFilter::Trace => 5,
+    }
+}
+
+fn parse_log_level(value: &str) -> Result<LevelFilter, AppError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "error" => Ok(LevelFilter::Error),
+        "warn" | "warning" => Ok(LevelFilter::Warn),
+        "info" => Ok(LevelFilter::Info),
+        "debug" => Ok(LevelFilter::Debug),
+        "trace" => Ok(LevelFilter::Trace),
+        "off" => Ok(LevelFilter::Off),
+        _ => Err(AppError::Message(
+            "Log level must be error, warn, info, debug, trace, or off".into(),
+        )),
+    }
+}
+
+impl FileLogger {
+    fn new(app_data_dir: &Path, level: LevelFilter) -> Result<Self, AppError> {
+        let directory = app_data_dir.join(LOG_DIRECTORY);
+        fs::create_dir_all(&directory)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(directory.join(LOG_FILE))?;
+        Ok(Self {
+            inner: Arc::new(FileLoggerInner {
+                file: Mutex::new(file),
+                level: AtomicU8::new(log_filter_rank(level)),
+            }),
+        })
+    }
+
+    fn set_level(&self, level: LevelFilter) {
+        self.inner
+            .level
+            .store(log_filter_rank(level), Ordering::Relaxed);
+        log::set_max_level(level);
+    }
+}
+
+impl Log for FileLogger {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        log_level_rank(metadata.level()) <= self.inner.level.load(Ordering::Relaxed)
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or_default();
+        if let Ok(mut file) = self.inner.file.lock() {
+            let _ = writeln!(
+                file,
+                "[{}][{}][{}] {}",
+                timestamp,
+                record.level(),
+                record.target(),
+                record.args()
+            );
+        }
+    }
+
+    fn flush(&self) {
+        if let Ok(mut file) = self.inner.file.lock() {
+            let _ = file.flush();
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -270,15 +426,6 @@ fn save_config(state: &AppState, config: &AppConfig) -> Result<(), AppError> {
     Ok(())
 }
 
-fn save_tasks(state: &AppState, tasks: &[DownloadTask]) -> Result<(), AppError> {
-    fs::create_dir_all(&state.app_data_dir)?;
-    fs::write(
-        state.app_data_dir.join(TASKS_FILE),
-        serde_json::to_vec_pretty(tasks)?,
-    )?;
-    Ok(())
-}
-
 fn validate_config(config: &AppConfig) -> Result<(), AppError> {
     if config.download_dir.trim().is_empty() {
         return Err(AppError::Message(
@@ -290,11 +437,218 @@ fn validate_config(config: &AppConfig) -> Result<(), AppError> {
             "Sync interval must be at least one minute".into(),
         ));
     }
+    if config.api_rate_limit_ms > 3_600_000 {
+        return Err(AppError::Message(
+            "API rate limit cannot exceed 3600000 milliseconds".into(),
+        ));
+    }
     if config.yt_dlp_path.trim().is_empty() {
         return Err(AppError::Message("yt-dlp command cannot be empty".into()));
     }
     validate_proxy(&config.proxy)?;
+    parse_log_level(&config.log_level)?;
     Ok(())
+}
+
+fn sanitize_path_segment(value: &str, fallback: &str) -> String {
+    let mut result: String = value
+        .trim()
+        .chars()
+        .map(|character| {
+            if character.is_control()
+                || matches!(
+                    character,
+                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+                )
+            {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect();
+    while result.ends_with('.') || result.ends_with(' ') {
+        result.pop();
+    }
+    if result.is_empty() {
+        result = fallback.into();
+    }
+    if [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ]
+    .iter()
+    .any(|reserved| result.eq_ignore_ascii_case(reserved))
+    {
+        result.insert(0, '_');
+    }
+    result.chars().take(120).collect()
+}
+
+fn source_directory(
+    download_dir: &Path,
+    plugin_id: &str,
+    site: &str,
+    source_id: &str,
+    source_name: &str,
+) -> PathBuf {
+    let site_segment = sanitize_path_segment(site, plugin_id);
+    let source_key = if source_id.trim().is_empty() {
+        "unknown-source"
+    } else {
+        source_id
+    };
+    let collection_label = if source_name.trim().is_empty() {
+        source_key
+    } else {
+        source_name
+    };
+    let collection_segment = sanitize_path_segment(
+        &format!("{} [{}]", collection_label, source_key),
+        source_key,
+    );
+    download_dir.join(site_segment).join(collection_segment)
+}
+
+fn source_directory_for_source(
+    download_dir: &Path,
+    plugin: &PluginInfo,
+    source: &PluginSource,
+) -> PathBuf {
+    source_directory(
+        download_dir,
+        &plugin.id,
+        &plugin.site,
+        &source.id,
+        &source.name,
+    )
+}
+
+fn source_directory_for_task(download_dir: &Path, task: &DownloadTask) -> PathBuf {
+    source_directory(
+        download_dir,
+        &task.video.plugin_id,
+        &task.video.site,
+        &task.video.source_id,
+        &task.video.source_name,
+    )
+}
+
+fn is_placeholder_title(title: &str, video_id: &str) -> bool {
+    is_missing_metadata(title) || (!video_id.trim().is_empty() && title.trim() == video_id.trim())
+}
+
+fn downloaded_title_for_task(download_dir: &Path, task: &DownloadTask) -> Option<String> {
+    let video_id = task.video.id.trim();
+    if video_id.is_empty() {
+        return None;
+    }
+    let directory = source_directory_for_task(download_dir, task);
+    let suffix = format!(" [{}]", video_id);
+    let entries = fs::read_dir(directory).ok()?;
+    entries.flatten().find_map(|entry| {
+        let path = entry.path();
+        if !path.is_file() {
+            return None;
+        }
+        let stem = path.file_stem()?.to_str()?.trim();
+        let title = stem.strip_suffix(&suffix)?.trim();
+        if is_missing_metadata(title) {
+            None
+        } else {
+            Some(title.to_string())
+        }
+    })
+}
+
+fn same_source_key(task: &DownloadTask, plugin_id: &str, source_id: &str) -> bool {
+    task.video.plugin_id == plugin_id && task.video.source_id == source_id
+}
+
+fn save_source_tasks_for_source(
+    download_dir: &Path,
+    plugin_id: &str,
+    site: &str,
+    source_id: &str,
+    source_name: &str,
+    tasks: &[DownloadTask],
+) -> Result<(), AppError> {
+    let directory = source_directory(download_dir, plugin_id, site, source_id, source_name);
+    fs::create_dir_all(&directory)?;
+    let source_tasks: Vec<_> = tasks
+        .iter()
+        .filter(|candidate| same_source_key(candidate, plugin_id, source_id))
+        .cloned()
+        .collect();
+    fs::write(
+        directory.join(TASKS_FILE),
+        serde_json::to_vec_pretty(&source_tasks)?,
+    )?;
+    Ok(())
+}
+
+fn save_source_tasks(
+    download_dir: &Path,
+    task: &DownloadTask,
+    tasks: &[DownloadTask],
+) -> Result<(), AppError> {
+    save_source_tasks_for_source(
+        download_dir,
+        &task.video.plugin_id,
+        &task.video.site,
+        &task.video.source_id,
+        &task.video.source_name,
+        tasks,
+    )
+}
+
+fn load_source_tasks(
+    download_dir: &Path,
+    plugin: &PluginInfo,
+    source: &PluginSource,
+) -> Vec<DownloadTask> {
+    let path = source_directory_for_source(download_dir, plugin, source).join(TASKS_FILE);
+    let Ok(content) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(mut tasks) = serde_json::from_str::<Vec<DownloadTask>>(&content) else {
+        return Vec::new();
+    };
+    let mut metadata_repaired = false;
+    for task in &mut tasks {
+        if task.video.plugin_id.is_empty() {
+            task.video.plugin_id = plugin.id.clone();
+        }
+        if task.video.site.is_empty() {
+            task.video.site = plugin.site.clone();
+        }
+        if task.video.source_id.is_empty() {
+            task.video.source_id = source.id.clone();
+        }
+        if task.video.source_name.is_empty() {
+            task.video.source_name = source.name.clone();
+        }
+        if is_placeholder_title(&task.video.title, &task.video.id) {
+            if let Some(title) = downloaded_title_for_task(download_dir, task) {
+                task.video.title = title;
+                metadata_repaired = true;
+            }
+        }
+    }
+    if metadata_repaired {
+        let _ = fs::write(&path, serde_json::to_vec_pretty(&tasks).unwrap_or_default());
+    }
+    tasks
+}
+
+fn load_all_source_tasks(download_dir: &Path, plugins: &[PluginInfo]) -> Vec<DownloadTask> {
+    let mut tasks = Vec::new();
+    for plugin in plugins {
+        for source in &plugin.sources {
+            tasks.extend(load_source_tasks(download_dir, plugin, source));
+        }
+    }
+    tasks
 }
 
 fn validate_proxy(proxy: &str) -> Result<(), AppError> {
@@ -512,16 +866,25 @@ fn browser_cookie_error_message(stderr: &str) -> String {
     trimmed.chars().take(1200).collect()
 }
 
-fn run_yt_dlp(config: &AppConfig, args: &[String]) -> Result<std::process::Output, AppError> {
+fn hidden_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    command
+}
+
+fn run_yt_dlp(config: &AppConfig, args: &[String]) -> Result<Output, AppError> {
     let configured = config.yt_dlp_path.trim().trim_matches('"').to_string();
-    match Command::new(&configured).args(args).output() {
+    log::debug!("Starting yt-dlp process: {}", configured);
+    match hidden_command(&configured).args(args).output() {
         Ok(output) => Ok(output),
         Err(primary_error) => {
             let mut fallback_output = None;
             for python in ["py", "python", "python3"] {
                 let mut fallback_args = vec!["-m".to_string(), "yt_dlp".to_string()];
                 fallback_args.extend(args.iter().cloned());
-                if let Ok(output) = Command::new(python).args(&fallback_args).output() {
+                if let Ok(output) = hidden_command(python).args(&fallback_args).output() {
+                    log::debug!("Starting yt-dlp through Python launcher: {}", python);
                     if output.status.success() {
                         return Ok(output);
                     }
@@ -546,52 +909,249 @@ fn fetch_source(
     source: &PluginSource,
 ) -> Result<Vec<VideoItem>, AppError> {
     let cookie_file = plugin_cookie_file(app_data_dir, plugin)?;
-    let extra = [
-        "--flat-playlist",
-        "--ignore-errors",
-        "--print",
-        "%(id)s\t%(title)s\t%(webpage_url)s",
-        &source.url,
+    let mut extra = vec![
+        "--no-flat-playlist".to_string(),
+        "--ignore-errors".to_string(),
+        "--dump-json".to_string(),
     ];
-    let args = plugin_yt_dlp_args(config, plugin, cookie_file.as_deref(), &extra);
+    if config.api_rate_limit_ms > 0 {
+        extra.push("--sleep-requests".into());
+        extra.push(format!("{:.3}", config.api_rate_limit_ms as f64 / 1000.0));
+    }
+    extra.push(source.url.clone());
+    let extra_refs: Vec<_> = extra.iter().map(String::as_str).collect();
+    let args = plugin_yt_dlp_args(config, plugin, cookie_file.as_deref(), &extra_refs);
     let output = run_yt_dlp(config, &args)?;
     if !output.status.success() {
         return Err(AppError::Message(browser_cookie_error_message(
             &String::from_utf8_lossy(&output.stderr),
         )));
     }
-    Ok(parse_video_items(
+    let items = parse_video_items(
         &String::from_utf8_lossy(&output.stdout),
         &plugin.id,
-    ))
+        &plugin.site,
+        &source.id,
+        &source.name,
+    );
+    log::info!(
+        "Source fetched: plugin={} source={} videos={}",
+        plugin.id,
+        source.id,
+        items.len()
+    );
+    Ok(items)
 }
 
-fn parse_video_items(text: &str, plugin_id: &str) -> Vec<VideoItem> {
+fn is_missing_metadata(value: &str) -> bool {
+    let normalized = value.trim();
+    normalized.is_empty()
+        || normalized.eq_ignore_ascii_case("na")
+        || normalized.eq_ignore_ascii_case("n/a")
+        || normalized.eq_ignore_ascii_case("none")
+}
+
+fn json_string_field(value: &serde_json::Value, names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| {
+        value
+            .get(*name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|field| !is_missing_metadata(field))
+            .map(ToOwned::to_owned)
+    })
+}
+
+fn parse_json_video_item(
+    line: &str,
+    plugin_id: &str,
+    site: &str,
+    source_id: &str,
+    source_name: &str,
+) -> Option<VideoItem> {
+    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    let id = json_string_field(&value, &["id"])?;
+    let url = json_string_field(&value, &["webpage_url", "original_url", "url"])?;
+    let title = json_string_field(&value, &["title", "fulltitle"]).unwrap_or_else(|| id.clone());
+    Some(VideoItem {
+        id,
+        title,
+        url,
+        plugin_id: plugin_id.into(),
+        site: site.into(),
+        source_id: source_id.into(),
+        source_name: source_name.into(),
+    })
+}
+
+fn parse_video_items(
+    text: &str,
+    plugin_id: &str,
+    site: &str,
+    source_id: &str,
+    source_name: &str,
+) -> Vec<VideoItem> {
     text.lines()
         .filter_map(|line| {
+            if let Some(item) = parse_json_video_item(line, plugin_id, site, source_id, source_name)
+            {
+                return Some(item);
+            }
             let mut fields = line.splitn(3, '\t');
-            let id = fields.next()?.trim();
-            let title = fields.next()?.trim();
-            let url = fields.next()?.trim();
-            if id.is_empty() || url.is_empty() {
+            let id = fields.next()?.trim().to_string();
+            let title = fields.next()?.trim().to_string();
+            let url = fields.next()?.trim().to_string();
+            if is_missing_metadata(&id) || is_missing_metadata(&url) {
                 return None;
             }
             Some(VideoItem {
-                id: id.into(),
-                title: if title.is_empty() {
-                    id.into()
+                id: id.clone(),
+                title: if is_missing_metadata(&title) {
+                    id
                 } else {
-                    title.into()
+                    title
                 },
-                url: url.into(),
+                url,
                 plugin_id: plugin_id.into(),
+                site: site.into(),
+                source_id: source_id.into(),
+                source_name: source_name.into(),
             })
         })
         .collect()
 }
 
+fn is_cancel_requested(state: &AppState, task_id: &str) -> Result<bool, AppError> {
+    state
+        .cancel_requested
+        .lock()
+        .map(|requests| requests.contains(task_id))
+        .map_err(|_| AppError::Message("Cancellation lock poisoned".into()))
+}
+
+fn clear_cancel_request(state: &AppState, task_id: &str) -> Result<(), AppError> {
+    state
+        .cancel_requested
+        .lock()
+        .map(|mut requests| {
+            requests.remove(task_id);
+        })
+        .map_err(|_| AppError::Message("Cancellation lock poisoned".into()))
+}
+
+fn spawn_download_process(
+    config: &AppConfig,
+    args: &[String],
+) -> Result<(Child, String), AppError> {
+    let configured = config.yt_dlp_path.trim().trim_matches('"').to_string();
+    let mut command = hidden_command(&configured);
+    command
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    match command.spawn() {
+        Ok(child) => Ok((child, configured)),
+        Err(primary_error) => {
+            for python in ["py", "python", "python3"] {
+                let mut fallback_args = vec!["-m".to_string(), "yt_dlp".to_string()];
+                fallback_args.extend(args.iter().cloned());
+                let mut fallback = hidden_command(python);
+                fallback
+                    .args(&fallback_args)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                match fallback.spawn() {
+                    Ok(child) => {
+                        log::debug!("Starting download through Python launcher: {}", python);
+                        return Ok((child, python.into()));
+                    }
+                    Err(_) => {}
+                }
+            }
+            Err(AppError::Message(format!(
+                "Unable to run yt-dlp ({}): {}",
+                configured, primary_error
+            )))
+        }
+    }
+}
+
+fn run_cancellable_download(
+    state: &AppState,
+    config: &AppConfig,
+    args: &[String],
+    task_id: &str,
+) -> Result<Output, AppError> {
+    let (mut child, program) = spawn_download_process(config, args)?;
+    log::debug!(
+        "Started cancellable yt-dlp download: {} task={}",
+        program,
+        task_id
+    );
+    let stdout_reader = child.stdout.take().map(|stdout| {
+        thread::spawn(move || {
+            let mut output = Vec::new();
+            let mut reader = stdout;
+            let _ = reader.read_to_end(&mut output);
+            output
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|stderr| {
+        thread::spawn(move || {
+            let mut output = Vec::new();
+            let mut reader = stderr;
+            let _ = reader.read_to_end(&mut output);
+            output
+        })
+    });
+
+    loop {
+        if is_cancel_requested(state, task_id)? {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader
+                .map(|reader| reader.join().unwrap_or_default())
+                .unwrap_or_default();
+            let _ = stderr_reader
+                .map(|reader| reader.join().unwrap_or_default())
+                .unwrap_or_default();
+            return Err(AppError::Canceled);
+        }
+
+        match child.try_wait()? {
+            Some(status) => {
+                let stdout = stdout_reader
+                    .map(|reader| reader.join().unwrap_or_default())
+                    .unwrap_or_default();
+                let stderr = stderr_reader
+                    .map(|reader| reader.join().unwrap_or_default())
+                    .unwrap_or_default();
+                if is_cancel_requested(state, task_id)? {
+                    return Err(AppError::Canceled);
+                }
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            None => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+fn printed_download_title(stdout: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !is_missing_metadata(line))
+        .map(ToOwned::to_owned)
+}
+
 fn download_task(state: &AppState, task_id: &str) -> Result<(), AppError> {
-    let (config, video) = {
+    clear_cancel_request(state, task_id)?;
+    let (config, task_snapshot, task) = {
         let config = state
             .config
             .lock()
@@ -605,55 +1165,144 @@ fn download_task(state: &AppState, task_id: &str) -> Result<(), AppError> {
             .iter_mut()
             .find(|x| x.id == task_id)
             .ok_or_else(|| AppError::Message("Task not found".into()))?;
+        if !matches!(task.status, TaskStatus::Queued) {
+            return Ok(());
+        }
         task.status = TaskStatus::Downloading;
         task.error = None;
-        let video = task.video.clone();
-        save_tasks(state, &tasks)?;
-        (config, video)
+        let task = task.clone();
+        let task_snapshot = tasks.clone();
+        (config, task_snapshot, task)
     };
+    save_source_tasks(Path::new(&config.download_dir), &task, &task_snapshot)?;
+
     let plugin = state
         .plugins
         .lock()
         .map_err(|_| AppError::Message("Plugin lock poisoned".into()))?
         .iter()
-        .find(|plugin| plugin.id == video.plugin_id)
+        .find(|plugin| plugin.id == task.video.plugin_id)
         .cloned();
-    fs::create_dir_all(&config.download_dir)?;
-    let output_template = Path::new(&config.download_dir)
+    let source_directory = source_directory_for_task(Path::new(&config.download_dir), &task);
+    fs::create_dir_all(&source_directory)?;
+    let output_template = source_directory
         .join("%(title)s [%(id)s].%(ext)s")
         .to_string_lossy()
         .to_string();
-    let extra = ["--no-playlist", "--output", &output_template, &video.url];
+    let mut extra = vec!["--no-playlist".to_string()];
+    if task.force_overwrite {
+        extra.push("--force-overwrites".to_string());
+    }
+    extra.push("--print".to_string());
+    extra.push("before_dl:%(title)s".to_string());
+    if config.download_rate_limit_kbps > 0 {
+        extra.push("--limit-rate".to_string());
+        extra.push(format!("{}K", config.download_rate_limit_kbps));
+    }
+    extra.push("--output".to_string());
+    extra.push(output_template);
+    extra.push(task.video.url.clone());
+    let extra_refs: Vec<_> = extra.iter().map(String::as_str).collect();
+    log::info!(
+        "Starting download task={} plugin={} source={}",
+        task_id,
+        task.video.plugin_id,
+        task.video.source_id
+    );
     let result = match plugin.as_ref() {
         Some(plugin) => plugin_cookie_file(&state.app_data_dir, plugin)
-            .map(|cookie_file| plugin_yt_dlp_args(&config, plugin, cookie_file.as_deref(), &extra))
-            .and_then(|args| run_yt_dlp(&config, &args)),
-        None => run_yt_dlp(&config, &yt_dlp_args(&config, &extra)),
+            .map(|cookie_file| {
+                plugin_yt_dlp_args(&config, plugin, cookie_file.as_deref(), &extra_refs)
+            })
+            .and_then(|args| run_cancellable_download(state, &config, &args, task_id)),
+        None => {
+            let args = yt_dlp_args(&config, &extra_refs);
+            run_cancellable_download(state, &config, &args, task_id)
+        }
     };
+
+    clear_cancel_request(state, task_id)?;
     let mut tasks = state
         .tasks
         .lock()
         .map_err(|_| AppError::Message("Task lock poisoned".into()))?;
-    let task = tasks
-        .iter_mut()
-        .find(|x| x.id == task_id)
-        .ok_or_else(|| AppError::Message("Task not found".into()))?;
-    match result {
-        Ok(output) if output.status.success() => {
-            task.status = TaskStatus::Completed;
+    let cancel_was_requested = is_cancel_requested(state, task_id)?;
+    let task_copy = {
+        let task = tasks
+            .iter_mut()
+            .find(|x| x.id == task_id)
+            .ok_or_else(|| AppError::Message("Task not found".into()))?;
+        match if cancel_was_requested {
+            Err(AppError::Canceled)
+        } else {
+            result
+        } {
+            Ok(output) if output.status.success() => {
+                if let Some(title) = printed_download_title(&output.stdout) {
+                    task.video.title = title;
+                }
+                task.status = TaskStatus::Completed;
+                task.error = None;
+                task.force_overwrite = false;
+                log::info!("Download completed: task={}", task_id);
+            }
+            Ok(output) => {
+                task.status = TaskStatus::Failed;
+                task.error = Some(browser_cookie_error_message(&String::from_utf8_lossy(
+                    &output.stderr,
+                )));
+                task.force_overwrite = false;
+                log::warn!(
+                    "Download failed: task={} exit_status={}",
+                    task_id,
+                    output.status
+                );
+            }
+            Err(AppError::Canceled) => {
+                task.status = TaskStatus::Canceled;
+                task.error = None;
+                task.force_overwrite = false;
+                log::info!("Download canceled: task={}", task_id);
+            }
+            Err(error) => {
+                task.status = TaskStatus::Failed;
+                task.error = Some(error.to_string());
+                task.force_overwrite = false;
+                log::warn!("Download failed to start: task={}", task_id);
+            }
         }
-        Ok(output) => {
-            task.status = TaskStatus::Failed;
-            task.error = Some(browser_cookie_error_message(&String::from_utf8_lossy(
-                &output.stderr,
-            )));
-        }
-        Err(error) => {
-            task.status = TaskStatus::Failed;
-            task.error = Some(error.to_string());
-        }
+        task.clone()
+    };
+    let task_snapshot = tasks.clone();
+    drop(tasks);
+    clear_cancel_request(state, task_id)?;
+    save_source_tasks(Path::new(&config.download_dir), &task_copy, &task_snapshot)
+}
+
+fn mark_task_failed(state: &AppState, task_id: &str, error: &AppError) {
+    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
+        return;
+    };
+    let Ok(mut tasks) = state.tasks.lock() else {
+        return;
+    };
+    let Some(task) = tasks.iter_mut().find(|task| task.id == task_id) else {
+        return;
+    };
+    if !matches!(task.status, TaskStatus::Downloading) {
+        return;
     }
-    save_tasks(state, &tasks)
+    task.status = TaskStatus::Failed;
+    task.error = Some(error.to_string());
+    task.force_overwrite = false;
+    let task_copy = task.clone();
+    let task_snapshot = tasks.clone();
+    drop(tasks);
+    if let Err(save_error) =
+        save_source_tasks(Path::new(&config.download_dir), &task_copy, &task_snapshot)
+    {
+        log::error!("Unable to persist failed task {}: {}", task_id, save_error);
+    }
 }
 
 #[tauri::command]
@@ -668,6 +1317,7 @@ fn get_config(state: State<'_, AppState>) -> Result<AppConfig, AppError> {
 #[tauri::command]
 fn save_settings(state: State<'_, AppState>, config: AppConfig) -> Result<AppConfig, AppError> {
     validate_config(&config)?;
+    let log_level = parse_log_level(&config.log_level)?;
     save_config(&state, &config)?;
     *state
         .config
@@ -680,6 +1330,11 @@ fn save_settings(state: State<'_, AppState>, config: AppConfig) -> Result<AppCon
     for plugin in plugins.iter_mut() {
         plugin.enabled = config.enabled_plugins.iter().any(|x| x == &plugin.id);
     }
+    if state.sync_schedule_active.load(Ordering::SeqCst) {
+        schedule_next_sync(&state)?;
+    }
+    state.logger.set_level(log_level);
+    log::info!("Settings saved; log_level={}", config.log_level);
     Ok(config)
 }
 
@@ -716,6 +1371,11 @@ fn persist_plugin(state: &AppState, mut plugin: PluginInfo) -> Result<Vec<Plugin
         config.enabled_plugins.retain(|x| x != &plugin.id);
     }
     save_config(state, &config)?;
+    log::info!(
+        "Plugin saved: plugin={} sources={}",
+        plugin.id,
+        plugin.sources.len()
+    );
     Ok(snapshot)
 }
 
@@ -772,6 +1432,7 @@ fn remove_plugin(app: AppHandle, plugin_id: String) -> Result<Vec<PluginInfo>, A
         .map_err(|_| AppError::Message("Config lock poisoned".into()))?;
     config.enabled_plugins.retain(|x| x != &plugin_id);
     save_config(&state, &config)?;
+    log::info!("Plugin removed: plugin={}", plugin_id);
     Ok(snapshot)
 }
 
@@ -809,30 +1470,64 @@ fn set_plugin_enabled(
         return Err(AppError::Message("Plugin not found".into()));
     };
     plugin.enabled = enabled;
+    log::info!(
+        "Plugin enabled state changed: plugin={} enabled={}",
+        plugin_id,
+        enabled
+    );
     Ok(plugins.clone())
 }
 
-fn add_sync_items_to_tasks(state: &AppState, items: &[VideoItem]) -> Result<(), AppError> {
+fn add_sync_items_to_tasks(
+    state: &AppState,
+    plugin: &PluginInfo,
+    source: &PluginSource,
+    items: &[VideoItem],
+) -> Result<(), AppError> {
+    let download_dir = state
+        .config
+        .lock()
+        .map_err(|_| AppError::Message("Config lock poisoned".into()))?
+        .download_dir
+        .clone();
     let mut tasks = state
         .tasks
         .lock()
         .map_err(|_| AppError::Message("Task lock poisoned".into()))?;
     for video in items {
-        if let Some(task) = tasks.iter_mut().find(|task| task.video.url == video.url) {
-            if matches!(task.status, TaskStatus::Failed) {
-                task.status = TaskStatus::Queued;
-                task.error = None;
-            }
+        if let Some(task) = tasks.iter_mut().find(|task| {
+            task.video.plugin_id == plugin.id
+                && task.video.source_id == source.id
+                && task.video.url == video.url
+        }) {
+            task.video = video.clone();
+            log::debug!(
+                "Existing task retained: task={} plugin={} source={} status={:?}",
+                task.id,
+                plugin.id,
+                source.id,
+                task.status
+            );
         } else {
             tasks.push(DownloadTask {
                 id: Uuid::new_v4().to_string(),
                 video: video.clone(),
                 status: TaskStatus::Queued,
                 error: None,
+                force_overwrite: false,
             });
         }
     }
-    save_tasks(state, &tasks)
+    let task_snapshot = tasks.clone();
+    drop(tasks);
+    save_source_tasks_for_source(
+        Path::new(&download_dir),
+        &plugin.id,
+        &plugin.site,
+        &source.id,
+        &source.name,
+        &task_snapshot,
+    )
 }
 
 fn sync_all(state: &AppState) -> Result<Vec<SyncResult>, AppError> {
@@ -847,6 +1542,7 @@ fn sync_all(state: &AppState) -> Result<Vec<SyncResult>, AppError> {
         .map_err(|_| AppError::Message("Plugin lock poisoned".into()))?
         .clone();
     let mut results = Vec::new();
+    log::info!("Starting synchronization");
     for plugin in plugins.into_iter().filter(|x| x.enabled) {
         let sources: Vec<_> = plugin
             .sources
@@ -867,7 +1563,7 @@ fn sync_all(state: &AppState) -> Result<Vec<SyncResult>, AppError> {
         for source in sources {
             match fetch_source(&config, &state.app_data_dir, &plugin, &source) {
                 Ok(items) => {
-                    add_sync_items_to_tasks(state, &items)?;
+                    add_sync_items_to_tasks(state, &plugin, &source, &items)?;
                     results.push(SyncResult {
                         plugin_id: plugin.id.clone(),
                         source_id: source.id,
@@ -876,16 +1572,35 @@ fn sync_all(state: &AppState) -> Result<Vec<SyncResult>, AppError> {
                         error: None,
                     });
                 }
-                Err(error) => results.push(SyncResult {
-                    plugin_id: plugin.id.clone(),
-                    source_id: source.id,
-                    source_name: source.name,
-                    items: Vec::new(),
-                    error: Some(error.to_string()),
-                }),
+                Err(error) => {
+                    log::warn!(
+                        "Synchronization source failed: plugin={} source={}",
+                        plugin.id,
+                        source.id
+                    );
+                    results.push(SyncResult {
+                        plugin_id: plugin.id.clone(),
+                        source_id: source.id,
+                        source_name: source.name,
+                        items: Vec::new(),
+                        error: Some(error.to_string()),
+                    });
+                }
             }
         }
     }
+    log::info!(
+        "Synchronization finished: sources={} errors={} videos={}",
+        results.len(),
+        results
+            .iter()
+            .filter(|result| result.error.is_some())
+            .count(),
+        results
+            .iter()
+            .map(|result| result.items.len())
+            .sum::<usize>()
+    );
     Ok(results)
 }
 
@@ -906,8 +1621,35 @@ fn start_download_worker(app: AppHandle) {
                     .find(|task| matches!(task.status, TaskStatus::Queued))
                     .map(|task| task.id.clone())
             });
-            let Some(task_id) = next_id else { break };
-            let _ = download_task(&app.state::<AppState>(), &task_id);
+            let Some(task_id) = next_id else {
+                app.state::<AppState>()
+                    .worker_running
+                    .store(false, Ordering::SeqCst);
+                let queued = app
+                    .state::<AppState>()
+                    .tasks
+                    .lock()
+                    .map(|tasks| {
+                        tasks
+                            .iter()
+                            .any(|task| matches!(task.status, TaskStatus::Queued))
+                    })
+                    .unwrap_or(false);
+                if queued
+                    && app
+                        .state::<AppState>()
+                        .worker_running
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    continue;
+                }
+                break;
+            };
+            if let Err(error) = download_task(&app.state::<AppState>(), &task_id) {
+                log::error!("Download worker error: task={}", task_id);
+                mark_task_failed(&app.state::<AppState>(), &task_id, &error);
+            }
             if let Ok(tasks) = app.state::<AppState>().tasks.lock() {
                 let _ = app.emit("tasks-changed", tasks.clone());
             }
@@ -921,6 +1663,7 @@ fn start_download_worker(app: AppHandle) {
 #[tauri::command]
 fn sync_now(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<SyncResult>, AppError> {
     let results = sync_all(&state)?;
+    activate_sync_schedule(&state)?;
     let auto_download = state
         .config
         .lock()
@@ -930,6 +1673,51 @@ fn sync_now(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<SyncResult
         start_download_worker(app);
     }
     Ok(results)
+}
+
+fn sync_interval(state: &AppState) -> Result<Duration, AppError> {
+    let minutes = state
+        .config
+        .lock()
+        .map_err(|_| AppError::Message("Config lock poisoned".into()))?
+        .interval_minutes
+        .max(1);
+    Ok(Duration::from_secs(minutes.saturating_mul(60)))
+}
+
+fn schedule_next_sync(state: &AppState) -> Result<(), AppError> {
+    let next = SystemTime::now() + sync_interval(state)?;
+    *state
+        .next_sync_at
+        .lock()
+        .map_err(|_| AppError::Message("Schedule lock poisoned".into()))? = Some(next);
+    Ok(())
+}
+
+fn activate_sync_schedule(state: &AppState) -> Result<(), AppError> {
+    schedule_next_sync(state)?;
+    state.sync_schedule_active.store(true, Ordering::SeqCst);
+    log::info!("Scheduled synchronization activated");
+    Ok(())
+}
+
+fn sync_status(state: &AppState) -> Result<SyncStatus, AppError> {
+    let active = state.sync_schedule_active.load(Ordering::SeqCst);
+    let next_sync_at = state
+        .next_sync_at
+        .lock()
+        .map_err(|_| AppError::Message("Schedule lock poisoned".into()))?
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs());
+    Ok(SyncStatus {
+        active,
+        next_sync_at: if active { next_sync_at } else { None },
+    })
+}
+
+#[tauri::command]
+fn get_sync_status(state: State<'_, AppState>) -> Result<SyncStatus, AppError> {
+    sync_status(&state)
 }
 
 #[tauri::command]
@@ -951,13 +1739,21 @@ fn enqueue_download(
         video,
         status: TaskStatus::Queued,
         error: None,
+        force_overwrite: false,
     };
+    let config = state
+        .config
+        .lock()
+        .map_err(|_| AppError::Message("Config lock poisoned".into()))?
+        .clone();
     let mut tasks = state
         .tasks
         .lock()
         .map_err(|_| AppError::Message("Task lock poisoned".into()))?;
     tasks.push(task.clone());
-    save_tasks(&state, &tasks)?;
+    let task_snapshot = tasks.clone();
+    drop(tasks);
+    save_source_tasks(Path::new(&config.download_dir), &task, &task_snapshot)?;
     Ok(task)
 }
 
@@ -979,15 +1775,112 @@ fn start_download(
     Ok(task)
 }
 
+#[tauri::command]
+fn cancel_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<DownloadTask, AppError> {
+    let config = state
+        .config
+        .lock()
+        .map_err(|_| AppError::Message("Config lock poisoned".into()))?
+        .clone();
+    let mut persist = None;
+    let task = {
+        let mut tasks = state
+            .tasks
+            .lock()
+            .map_err(|_| AppError::Message("Task lock poisoned".into()))?;
+        let task_copy = {
+            let task = tasks
+                .iter_mut()
+                .find(|task| task.id == task_id)
+                .ok_or_else(|| AppError::Message("Task not found".into()))?;
+            match task.status {
+                TaskStatus::Queued => {
+                    task.status = TaskStatus::Canceled;
+                    task.error = None;
+                    task.force_overwrite = false;
+                }
+                TaskStatus::Downloading => {
+                    state
+                        .cancel_requested
+                        .lock()
+                        .map_err(|_| AppError::Message("Cancellation lock poisoned".into()))?
+                        .insert(task_id.clone());
+                }
+                TaskStatus::Completed | TaskStatus::Canceled | TaskStatus::Failed => {
+                    return Err(AppError::Message(
+                        "Only queued or downloading tasks can be canceled".into(),
+                    ));
+                }
+            }
+            task.clone()
+        };
+        if matches!(task_copy.status, TaskStatus::Canceled) {
+            persist = Some((task_copy.clone(), tasks.clone()));
+        }
+        task_copy
+    };
+    if let Some((task, tasks)) = persist {
+        save_source_tasks(Path::new(&config.download_dir), &task, &tasks)?;
+        log::info!("Queued download canceled: task={}", task_id);
+    } else {
+        log::info!("Cancellation requested: task={}", task_id);
+    }
+    if let Ok(tasks) = state.tasks.lock() {
+        let _ = app.emit("tasks-changed", tasks.clone());
+    }
+    Ok(task)
+}
+
+#[tauri::command]
+fn redownload_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<DownloadTask, AppError> {
+    let config = state
+        .config
+        .lock()
+        .map_err(|_| AppError::Message("Config lock poisoned".into()))?
+        .clone();
+    let (task, tasks) = {
+        let mut tasks = state
+            .tasks
+            .lock()
+            .map_err(|_| AppError::Message("Task lock poisoned".into()))?;
+        let task = tasks
+            .iter_mut()
+            .find(|task| task.id == task_id)
+            .ok_or_else(|| AppError::Message("Task not found".into()))?;
+        if matches!(task.status, TaskStatus::Downloading) {
+            return Err(AppError::Message(
+                "A downloading task must be canceled before it can be downloaded again".into(),
+            ));
+        }
+        task.status = TaskStatus::Queued;
+        task.error = None;
+        task.force_overwrite = true;
+        (task.clone(), tasks.clone())
+    };
+    clear_cancel_request(&state, &task_id)?;
+    save_source_tasks(Path::new(&config.download_dir), &task, &tasks)?;
+    log::info!("Download queued again: task={}", task_id);
+    start_download_worker(app);
+    Ok(task)
+}
+
 fn check_yt_dlp_version(config: &AppConfig) -> Result<String, AppError> {
     let configured = config.yt_dlp_path.trim().trim_matches('"');
-    match Command::new(configured).arg("--version").output() {
+    match hidden_command(configured).arg("--version").output() {
         Ok(output) if output.status.success() => {
             Ok(String::from_utf8_lossy(&output.stdout).trim().into())
         }
         Ok(_) | Err(_) => {
             for python in ["py", "python", "python3"] {
-                let output = Command::new(python)
+                let output = hidden_command(python)
                     .args(["-m", "yt_dlp", "--version"])
                     .output();
                 if let Ok(output) = output {
@@ -1201,7 +2094,15 @@ async fn bilibili_api<T: DeserializeOwned>(
     url: Url,
     cookie_header_value: &str,
     referer: &str,
+    rate_limit_ms: u64,
 ) -> Result<T, AppError> {
+    if rate_limit_ms > 0 {
+        tauri::async_runtime::spawn_blocking(move || {
+            thread::sleep(Duration::from_millis(rate_limit_ms));
+        })
+        .await
+        .map_err(|error| AppError::Message(format!("API rate limiter failed: {}", error)))?;
+    }
     let response = client
         .get(url)
         .header("Cookie", cookie_header_value)
@@ -1304,8 +2205,14 @@ async fn import_bilibili_favorites(
     let client = build_bilibili_client(&config, &plugin)?;
     let nav_url = Url::parse("https://api.bilibili.com/x/web-interface/nav")
         .map_err(|error| AppError::Message(format!("Invalid Bilibili API URL: {}", error)))?;
-    let nav: BilibiliNavData =
-        bilibili_api(&client, nav_url, &cookie_header_value, BILIBILI_LOGIN_URL).await?;
+    let nav: BilibiliNavData = bilibili_api(
+        &client,
+        nav_url,
+        &cookie_header_value,
+        BILIBILI_LOGIN_URL,
+        config.api_rate_limit_ms,
+    )
+    .await?;
     if !nav.is_login || nav.mid == 0 {
         return Err(AppError::Message(
             "Bilibili login was not detected in the login window".into(),
@@ -1322,6 +2229,7 @@ async fn import_bilibili_favorites(
         folder_url,
         &cookie_header_value,
         BILIBILI_LOGIN_URL,
+        config.api_rate_limit_ms,
     )
     .await?;
     let imported = folders
@@ -1341,15 +2249,27 @@ async fn import_bilibili_favorites(
     persist_plugin(&app.state::<AppState>(), updated)
 }
 
-fn initialise_state(app: &tauri::App) -> AppState {
+fn initialise_state(app: &tauri::App) -> Result<AppState, AppError> {
     let app_data_dir = app
         .path()
         .app_data_dir()
         .unwrap_or_else(|_| PathBuf::from(".favfetch"));
-    let config = fs::read_to_string(app_data_dir.join(CONFIG_FILE))
+    fs::create_dir_all(&app_data_dir)?;
+    let mut config: AppConfig = fs::read_to_string(app_data_dir.join(CONFIG_FILE))
         .ok()
         .and_then(|x| serde_json::from_str(&x).ok())
         .unwrap_or_default();
+    let log_level = match parse_log_level(&config.log_level) {
+        Ok(level) => level,
+        Err(_) => {
+            config.log_level = default_log_level();
+            LevelFilter::Info
+        }
+    };
+    let logger = FileLogger::new(&app_data_dir, log_level)?;
+    log::set_boxed_logger(Box::new(logger.clone()))
+        .map_err(|error| AppError::Message(format!("Unable to initialize logger: {}", error)))?;
+    logger.set_level(log_level);
     let mut plugins = builtin_plugins(&config);
     for custom in load_custom_plugins(&app_data_dir, &config) {
         if let Some(existing) = plugins.iter_mut().find(|x| x.id == custom.id) {
@@ -1360,44 +2280,81 @@ fn initialise_state(app: &tauri::App) -> AppState {
             plugins.push(custom);
         }
     }
-    let mut tasks: Vec<DownloadTask> = fs::read_to_string(app_data_dir.join(TASKS_FILE))
-        .ok()
-        .and_then(|x| serde_json::from_str(&x).ok())
-        .unwrap_or_default();
+    let mut tasks = load_all_source_tasks(Path::new(&config.download_dir), &plugins);
     for task in &mut tasks {
         if matches!(task.status, TaskStatus::Downloading) {
             task.status = TaskStatus::Queued;
         }
     }
-    AppState {
+    let state = AppState {
         config: Mutex::new(config),
         plugins: Mutex::new(plugins),
         tasks: Mutex::new(tasks),
         worker_running: AtomicBool::new(false),
+        sync_schedule_active: AtomicBool::new(false),
+        next_sync_at: Mutex::new(None),
+        cancel_requested: Mutex::new(HashSet::new()),
         app_data_dir,
+        logger,
+    };
+    log::info!("FavFetch state initialized");
+    Ok(state)
+}
+
+fn emit_sync_complete(app: &AppHandle, results: Vec<SyncResult>) {
+    let _ = app.emit("sync-complete", results);
+    let auto_download = app
+        .state::<AppState>()
+        .config
+        .lock()
+        .map(|config| config.auto_download)
+        .unwrap_or(false);
+    if auto_download {
+        start_download_worker(app.clone());
     }
+}
+
+fn start_initial_sync(app: AppHandle) {
+    thread::spawn(move || {
+        let state = app.state::<AppState>();
+        match sync_all(&state) {
+            Ok(results) => {
+                if let Err(error) = activate_sync_schedule(&state) {
+                    log::error!("Unable to activate synchronization schedule: {}", error);
+                }
+                emit_sync_complete(&app, results);
+            }
+            Err(error) => log::error!("Initial synchronization failed: {}", error),
+        }
+    });
 }
 
 fn scheduler(app: AppHandle) {
     thread::spawn(move || loop {
-        let minutes = app
-            .state::<AppState>()
-            .config
-            .lock()
-            .map(|x| x.interval_minutes.max(1))
-            .unwrap_or(30);
-        thread::sleep(Duration::from_secs(minutes * 60));
         let state = app.state::<AppState>();
-        if let Ok(results) = sync_all(&state) {
-            let auto_download = state
-                .config
+        let due = if state.sync_schedule_active.load(Ordering::SeqCst) {
+            state
+                .next_sync_at
                 .lock()
-                .map(|config| config.auto_download)
-                .unwrap_or(false);
-            let _ = app.emit("sync-complete", results);
-            if auto_download {
-                start_download_worker(app.clone());
-            }
+                .ok()
+                .and_then(|next| *next)
+                .map(|next| SystemTime::now() >= next)
+                .unwrap_or(true)
+        } else {
+            false
+        };
+        if !due {
+            thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+
+        match sync_all(&state) {
+            Ok(results) => emit_sync_complete(&app, results),
+            Err(error) => log::error!("Scheduled synchronization failed: {}", error),
+        }
+        if let Err(error) = schedule_next_sync(&state) {
+            log::error!("Unable to schedule next synchronization: {}", error);
+            state.sync_schedule_active.store(false, Ordering::SeqCst);
         }
     });
 }
@@ -1405,9 +2362,19 @@ fn scheduler(app: AppHandle) {
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            let state = initialise_state(app);
+            let state = initialise_state(app)?;
             app.manage(state);
+            log::info!("FavFetch started");
             scheduler(app.handle().clone());
+            let sync_on_start = app
+                .state::<AppState>()
+                .config
+                .lock()
+                .map(|config| config.sync_on_start)
+                .unwrap_or(false);
+            if sync_on_start {
+                start_initial_sync(app.handle().clone());
+            }
             if app
                 .state::<AppState>()
                 .config
@@ -1430,7 +2397,10 @@ pub fn run() {
             list_tasks,
             enqueue_download,
             start_download,
+            cancel_download,
+            redownload_download,
             check_yt_dlp,
+            get_sync_status,
             open_login_window,
             export_webview_cookies,
             get_cookie_status,
@@ -1529,11 +2499,70 @@ mod tests {
         let items = parse_video_items(
             "abc\tA title\thttps://example.com/watch?v=abc\ninvalid\nxyz\t\thttps://example.com/xyz\n",
             "example",
+            "example.com",
+            "likes",
+            "Likes",
         );
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].title, "A title");
         assert_eq!(items[1].title, "xyz");
         assert_eq!(items[1].plugin_id, "example");
+        assert_eq!(items[0].source_id, "likes");
+    }
+
+    #[test]
+    fn json_output_parser_uses_real_title_and_replaces_missing_metadata() {
+        let items = parse_video_items(
+            concat!(
+                r#"{"id":"BV1real","title":"A real title","webpage_url":"https://example.com/video/BV1real"}"#,
+                "\n",
+                r#"{"id":"BV1missing","title":"NA","webpage_url":"https://example.com/video/BV1missing"}"#,
+            ),
+            "example",
+            "example.com",
+            "likes",
+            "Likes",
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "A real title");
+        assert_eq!(items[1].title, "BV1missing");
+    }
+
+    #[test]
+    fn download_output_title_ignores_missing_metadata() {
+        assert_eq!(
+            printed_download_title(b"\nA real downloaded title\n"),
+            Some("A real downloaded title".into())
+        );
+        assert_eq!(printed_download_title(b"NA\n"), None);
+    }
+
+    #[test]
+    fn downloaded_file_name_can_restore_missing_task_title() {
+        let root = std::env::temp_dir().join(format!("favfetch-title-{}", Uuid::new_v4()));
+        let task = DownloadTask {
+            id: "task-1".into(),
+            video: VideoItem {
+                id: "BV1title".into(),
+                title: "NA".into(),
+                url: "https://example.com/video/BV1title".into(),
+                plugin_id: "example".into(),
+                site: "example.com".into(),
+                source_id: "likes".into(),
+                source_name: "Likes".into(),
+            },
+            status: TaskStatus::Completed,
+            error: None,
+            force_overwrite: false,
+        };
+        let directory = source_directory_for_task(&root, &task);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("A saved title [BV1title].mp4"), []).unwrap();
+        assert_eq!(
+            downloaded_title_for_task(&root, &task),
+            Some("A saved title".into())
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1546,6 +2575,15 @@ mod tests {
     }
 
     #[test]
+    fn validates_api_rate_limit_upper_bound() {
+        let mut config = AppConfig::default();
+        config.api_rate_limit_ms = 3_600_001;
+        assert!(validate_config(&config).is_err());
+        config.api_rate_limit_ms = 3_600_000;
+        assert!(validate_config(&config).is_ok());
+    }
+
+    #[test]
     fn plugin_and_source_ids_are_safe_file_names() {
         let valid = plugin(
             "https://example.com/",
@@ -1555,6 +2593,31 @@ mod tests {
         let mut invalid = valid;
         invalid.id = "../escape".into();
         assert!(validate_plugin(&invalid).is_err());
+    }
+
+    #[test]
+    fn source_directory_contains_site_and_favorite_identity() {
+        let path = source_directory(
+            Path::new("D:\\Videos"),
+            "bilibili",
+            "bilibili.com",
+            "folder-1",
+            "My Favorites",
+        );
+        assert_eq!(
+            path,
+            Path::new("D:\\Videos")
+                .join("bilibili.com")
+                .join("My Favorites [folder-1]")
+        );
+    }
+
+    #[test]
+    fn canceled_status_uses_stable_wire_value() {
+        assert_eq!(
+            serde_json::to_string(&TaskStatus::Canceled).unwrap(),
+            "\"canceled\""
+        );
     }
 
     #[test]

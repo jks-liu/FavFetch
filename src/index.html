@@ -16,7 +16,7 @@
           <button class="nav-item" data-view="plugins"><span>◈</span><span data-i18n="plugins">站点插件</span></button>
           <button class="nav-item" data-view="settings"><span>⚙</span><span data-i18n="settings">设置</span></button>
         </nav>
-        <div class="sidebar-footer"><span class="status-dot"></span><span data-i18n="schedulerReady">自动同步已启用</span></div>
+        <div class="sidebar-footer"><span class="status-dot"></span><span id="scheduler-status" data-i18n="schedulerInactive">定时同步未启动</span></div>
       </aside>
 
       <main class="main-content">
@@ -50,7 +50,7 @@
               <h2 data-i18n="welcomeTitle">把喜欢的视频，留在自己的设备上。</h2>
               <p class="muted" data-i18n="welcomeBody">FavFetch 会定期读取站点收藏，并将新内容加入下载队列。</p>
             </div>
-            <button class="primary-button" id="sync-now"><span>↻</span><span data-i18n="syncNow">立即同步</span></button>
+             <div class="sync-action"><button class="primary-button" id="sync-now"><span>↻</span><span data-i18n="syncNow">立即同步</span></button><p id="next-sync-countdown" class="sync-countdown" data-i18n="scheduleInactive">定时同步尚未启动</p></div>
           </div>
           <div class="stat-grid">
             <div class="stat"><span class="stat-label" data-i18n="queued">待处理</span><strong id="queued-count">0</strong><span class="stat-caption" data-i18n="queuedCaption">等待下载</span></div>
@@ -58,7 +58,9 @@
             <div class="stat"><span class="stat-label" data-i18n="enabledSites">已启用站点</span><strong id="site-count">0</strong><span class="stat-caption" data-i18n="enabledSitesCaption">正在监控收藏</span></div>
           </div>
           <div class="section-heading"><div><h3 data-i18n="downloadQueue">下载队列</h3><p class="muted" data-i18n="queueSubtitle">同步后，新视频会显示在这里。</p></div><button class="text-button" id="refresh-tasks"><span>↻</span><span data-i18n="refresh">刷新</span></button></div>
+          <div class="task-toolbar"><label class="task-search"><span class="sr-only">Search</span><input id="task-search" type="search" placeholder="搜索标题、地址或收藏夹" /></label><label><span class="sr-only">Status</span><select id="task-status-filter"><option value="all" data-i18n="allStatuses">全部状态</option><option value="queued" data-i18n="queuedStatus">待下载</option><option value="downloading" data-i18n="downloading">下载中</option><option value="completed" data-i18n="completedStatus">已完成</option><option value="canceled" data-i18n="canceled">已取消</option><option value="failed" data-i18n="failed">失败</option></select></label><label><span class="sr-only">Page size</span><select id="task-page-size"><option value="25">25</option><option value="50" selected>50</option><option value="100">100</option></select></label></div>
           <div id="task-list" class="task-list"></div>
+          <div class="task-pagination"><button class="secondary-button" id="task-prev"><span>←</span><span data-i18n="previous">上一页</span></button><span id="task-page-info" class="muted"></span><button class="secondary-button" id="task-next"><span data-i18n="next">下一页</span><span>→</span></button></div>
           <div id="sync-message" class="message" hidden></div>
         </section>
 
@@ -76,7 +78,11 @@
             <label><span data-i18n="downloadDir">下载目录</span><input id="download-dir" type="text" placeholder="D:\\Videos\\FavFetch" /></label>
             <label><span data-i18n="proxy">代理</span><input id="proxy" type="text" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" /><small data-i18n="proxyHelp">留空表示直连，支持 http、https 和 socks5。</small></label>
             <label><span data-i18n="interval">自动同步间隔（分钟）</span><input id="interval" type="number" min="1" max="10080" step="1" /></label>
+            <label class="check-row"><input id="sync-on-start" type="checkbox" /><span><strong data-i18n="syncOnStart">打开软件时立即同步</strong><small data-i18n="syncOnStartHelp">启动后立即执行一次同步，并开启定时同步。</small></span></label>
             <label class="check-row"><input id="auto-download" type="checkbox" /><span><strong data-i18n="autoDownload">自动下载新收藏</strong><small data-i18n="autoDownloadHelp">同步发现新视频后立即在后台下载。</small></span></label>
+            <label><span data-i18n="apiRateLimit">网站 API 请求间隔（毫秒）</span><input id="api-rate-limit" type="number" min="0" max="3600000" step="100" /><small data-i18n="apiRateLimitHelp">控制网站请求之间的最短等待时间，0 表示不额外等待。</small></label>
+            <label><span data-i18n="downloadRateLimit">视频下载限速（KB/s）</span><input id="download-rate-limit" type="number" min="0" step="1" /><small data-i18n="downloadRateLimitHelp">限制 yt-dlp 下载速度，0 表示不限速。</small></label>
+            <label><span data-i18n="logLevel">日志等级</span><select id="log-level"><option value="error" data-i18n="logError">错误</option><option value="warn" data-i18n="logWarn">警告</option><option value="info" selected data-i18n="logInfo">信息</option><option value="debug" data-i18n="logDebug">调试</option><option value="trace" data-i18n="logTrace">跟踪</option><option value="off" data-i18n="logOff">关闭</option></select><small data-i18n="logLevelHelp">日志保存在应用数据目录的 logs/favfetch.log。</small></label>
             <label><span data-i18n="ytPath">yt-dlp 命令</span><input id="yt-path" type="text" placeholder="yt-dlp" /></label>
             <div class="form-actions"><button type="submit" class="primary-button"><span>✓</span><span data-i18n="save">保存设置</span></button><span id="save-message" class="muted"></span></div>
           </form>
