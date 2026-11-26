@@ -4,13 +4,14 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
         Arc, Mutex,
     },
     thread,
@@ -23,6 +24,8 @@ use uuid::Uuid;
 
 const CONFIG_FILE: &str = "config.json";
 const TASKS_FILE: &str = "tasks.json";
+const DOWNLOAD_HISTORY_FILE: &str = "download-starts.json";
+const DOWNLOAD_WINDOW_MS: u64 = 60 * 60 * 1000;
 const PLUGIN_SCHEMA_VERSION: u32 = 2;
 const COOKIE_DIRECTORY: &str = "cookies";
 const LOG_DIRECTORY: &str = "logs";
@@ -91,6 +94,7 @@ pub struct AppConfig {
     pub api_rate_limit_ms: u64,
     #[serde(default = "default_download_rate_limit_kbps")]
     pub download_rate_limit_kbps: u64,
+    pub site_download_limits: BTreeMap<String, SiteDownloadLimits>,
     pub enabled_plugins: Vec<String>,
 }
 
@@ -112,7 +116,24 @@ impl Default for AppConfig {
             sync_on_start: default_sync_on_start(),
             api_rate_limit_ms: default_api_rate_limit_ms(),
             download_rate_limit_kbps: default_download_rate_limit_kbps(),
+            site_download_limits: BTreeMap::new(),
             enabled_plugins: vec!["youtube".into()],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SiteDownloadLimits {
+    pub concurrent: u32,
+    pub per_hour: u32,
+}
+
+impl Default for SiteDownloadLimits {
+    fn default() -> Self {
+        Self {
+            concurrent: 1,
+            per_hour: 0,
         }
     }
 }
@@ -198,7 +219,7 @@ pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub plugins: Mutex<Vec<PluginInfo>>,
     pub tasks: Mutex<Vec<DownloadTask>>,
-    pub worker_running: AtomicBool,
+    download_signal: Sender<DownloadSignal>,
     pub sync_schedule_active: AtomicBool,
     pub next_sync_at: Mutex<Option<SystemTime>>,
     pub cancel_requested: Mutex<HashSet<String>>,
@@ -422,8 +443,17 @@ fn config_path(state: &AppState) -> PathBuf {
 
 fn save_config(state: &AppState, config: &AppConfig) -> Result<(), AppError> {
     fs::create_dir_all(&state.app_data_dir)?;
-    fs::write(config_path(state), serde_json::to_vec_pretty(config)?)?;
+    write_atomically(&config_path(state), serde_json::to_vec_pretty(config)?)?;
     Ok(())
+}
+
+fn write_atomically(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let result = fs::write(&temporary, contents).and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 fn validate_config(config: &AppConfig) -> Result<(), AppError> {
@@ -444,6 +474,13 @@ fn validate_config(config: &AppConfig) -> Result<(), AppError> {
     }
     if config.yt_dlp_path.trim().is_empty() {
         return Err(AppError::Message("yt-dlp command cannot be empty".into()));
+    }
+    for (site, limits) in &config.site_download_limits {
+        if site.is_empty() || site != &normalize_site(site) || limits.concurrent == 0 {
+            return Err(AppError::Message(format!(
+                "Invalid download settings for {site}: use a normalized site domain and at least one parallel download"
+            )));
+        }
     }
     validate_proxy(&config.proxy)?;
     parse_log_level(&config.log_level)?;
@@ -578,10 +615,9 @@ fn save_source_tasks_for_source(
     let source_tasks: Vec<_> = tasks
         .iter()
         .filter(|candidate| same_source_key(candidate, plugin_id, source_id))
-        .cloned()
         .collect();
-    fs::write(
-        directory.join(TASKS_FILE),
+    write_atomically(
+        &directory.join(TASKS_FILE),
         serde_json::to_vec_pretty(&source_tasks)?,
     )?;
     Ok(())
@@ -851,6 +887,26 @@ fn plugin_cookie_file(
     Ok(Some(path))
 }
 
+struct DownloadCookies(PathBuf);
+
+impl DownloadCookies {
+    fn copy_from(app_data_dir: &Path, plugin: &PluginInfo) -> Result<Option<Self>, AppError> {
+        let Some(saved) = plugin_cookie_file(app_data_dir, plugin)? else {
+            return Ok(None);
+        };
+        // yt-dlp writes cookies back to its input file when it exits.
+        let copy = Self(saved.with_extension(format!("{}.tmp", Uuid::new_v4())));
+        fs::copy(saved, &copy.0)?;
+        Ok(Some(copy))
+    }
+}
+
+impl Drop for DownloadCookies {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 fn browser_cookie_error_message(stderr: &str) -> String {
     let trimmed = stderr.trim();
     let lowercase = trimmed.to_ascii_lowercase();
@@ -908,7 +964,7 @@ fn fetch_source(
     plugin: &PluginInfo,
     source: &PluginSource,
 ) -> Result<Vec<VideoItem>, AppError> {
-    let cookie_file = plugin_cookie_file(app_data_dir, plugin)?;
+    let cookies = DownloadCookies::copy_from(app_data_dir, plugin)?;
     let mut extra = vec![
         "--no-flat-playlist".to_string(),
         "--ignore-errors".to_string(),
@@ -920,7 +976,8 @@ fn fetch_source(
     }
     extra.push(source.url.clone());
     let extra_refs: Vec<_> = extra.iter().map(String::as_str).collect();
-    let args = plugin_yt_dlp_args(config, plugin, cookie_file.as_deref(), &extra_refs);
+    let cookie_file = cookies.as_ref().map(|file| file.0.as_path());
+    let args = plugin_yt_dlp_args(config, plugin, cookie_file, &extra_refs);
     let output = run_yt_dlp(config, &args)?;
     if !output.status.success() {
         return Err(AppError::Message(browser_cookie_error_message(
@@ -1149,33 +1206,19 @@ fn printed_download_title(stdout: &[u8]) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn download_task(state: &AppState, task_id: &str) -> Result<(), AppError> {
-    clear_cancel_request(state, task_id)?;
-    let (config, task_snapshot, task) = {
-        let config = state
-            .config
-            .lock()
-            .map_err(|_| AppError::Message("Config lock poisoned".into()))?
-            .clone();
-        let mut tasks = state
+fn download_task(
+    state: &AppState,
+    config: &AppConfig,
+    task: &DownloadTask,
+) -> Result<(), AppError> {
+    let task_id = task.id.as_str();
+    {
+        let tasks = state
             .tasks
             .lock()
             .map_err(|_| AppError::Message("Task lock poisoned".into()))?;
-        let task = tasks
-            .iter_mut()
-            .find(|x| x.id == task_id)
-            .ok_or_else(|| AppError::Message("Task not found".into()))?;
-        if !matches!(task.status, TaskStatus::Queued) {
-            return Ok(());
-        }
-        task.status = TaskStatus::Downloading;
-        task.error = None;
-        let task = task.clone();
-        let task_snapshot = tasks.clone();
-        (config, task_snapshot, task)
-    };
-    save_source_tasks(Path::new(&config.download_dir), &task, &task_snapshot)?;
-
+        save_source_tasks(Path::new(&config.download_dir), task, &tasks)?;
+    }
     let plugin = state
         .plugins
         .lock()
@@ -1209,19 +1252,26 @@ fn download_task(state: &AppState, task_id: &str) -> Result<(), AppError> {
         task.video.plugin_id,
         task.video.source_id
     );
-    let result = match plugin.as_ref() {
-        Some(plugin) => plugin_cookie_file(&state.app_data_dir, plugin)
-            .map(|cookie_file| {
-                plugin_yt_dlp_args(&config, plugin, cookie_file.as_deref(), &extra_refs)
-            })
-            .and_then(|args| run_cancellable_download(state, &config, &args, task_id)),
-        None => {
-            let args = yt_dlp_args(&config, &extra_refs);
-            run_cancellable_download(state, &config, &args, task_id)
+    let result = (|| {
+        if is_cancel_requested(state, task_id)? {
+            return Err(AppError::Canceled);
         }
-    };
+        let cookies = match plugin.as_ref() {
+            Some(plugin) => DownloadCookies::copy_from(&state.app_data_dir, plugin)?,
+            None => None,
+        };
+        let args = match plugin.as_ref() {
+            Some(plugin) => plugin_yt_dlp_args(
+                config,
+                plugin,
+                cookies.as_ref().map(|file| file.0.as_path()),
+                &extra_refs,
+            ),
+            None => yt_dlp_args(config, &extra_refs),
+        };
+        run_cancellable_download(state, config, &args, task_id)
+    })();
 
-    clear_cancel_request(state, task_id)?;
     let mut tasks = state
         .tasks
         .lock()
@@ -1273,16 +1323,11 @@ fn download_task(state: &AppState, task_id: &str) -> Result<(), AppError> {
         }
         task.clone()
     };
-    let task_snapshot = tasks.clone();
-    drop(tasks);
     clear_cancel_request(state, task_id)?;
-    save_source_tasks(Path::new(&config.download_dir), &task_copy, &task_snapshot)
+    save_source_tasks(Path::new(&config.download_dir), &task_copy, &tasks)
 }
 
-fn mark_task_failed(state: &AppState, task_id: &str, error: &AppError) {
-    let Ok(config) = state.config.lock().map(|config| config.clone()) else {
-        return;
-    };
+fn mark_task_failed(state: &AppState, config: &AppConfig, task_id: &str, error: &AppError) {
     let Ok(mut tasks) = state.tasks.lock() else {
         return;
     };
@@ -1292,14 +1337,17 @@ fn mark_task_failed(state: &AppState, task_id: &str, error: &AppError) {
     if !matches!(task.status, TaskStatus::Downloading) {
         return;
     }
-    task.status = TaskStatus::Failed;
-    task.error = Some(error.to_string());
+    if is_cancel_requested(state, task_id).unwrap_or(false) {
+        task.status = TaskStatus::Canceled;
+        task.error = None;
+    } else {
+        task.status = TaskStatus::Failed;
+        task.error = Some(error.to_string());
+    }
     task.force_overwrite = false;
     let task_copy = task.clone();
-    let task_snapshot = tasks.clone();
-    drop(tasks);
-    if let Err(save_error) =
-        save_source_tasks(Path::new(&config.download_dir), &task_copy, &task_snapshot)
+    let _ = clear_cancel_request(state, task_id);
+    if let Err(save_error) = save_source_tasks(Path::new(&config.download_dir), &task_copy, &tasks)
     {
         log::error!("Unable to persist failed task {}: {}", task_id, save_error);
     }
@@ -1315,14 +1363,20 @@ fn get_config(state: State<'_, AppState>) -> Result<AppConfig, AppError> {
 }
 
 #[tauri::command]
-fn save_settings(state: State<'_, AppState>, config: AppConfig) -> Result<AppConfig, AppError> {
+fn save_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: AppConfig,
+) -> Result<AppConfig, AppError> {
     validate_config(&config)?;
     let log_level = parse_log_level(&config.log_level)?;
-    save_config(&state, &config)?;
-    *state
+    let mut current = state
         .config
         .lock()
-        .map_err(|_| AppError::Message("Config lock poisoned".into()))? = config.clone();
+        .map_err(|_| AppError::Message("Config lock poisoned".into()))?;
+    let enable_auto_download = config.auto_download && !current.auto_download;
+    save_config(&state, &config)?;
+    *current = config.clone();
     let mut plugins = state
         .plugins
         .lock()
@@ -1330,10 +1384,17 @@ fn save_settings(state: State<'_, AppState>, config: AppConfig) -> Result<AppCon
     for plugin in plugins.iter_mut() {
         plugin.enabled = config.enabled_plugins.iter().any(|x| x == &plugin.id);
     }
+    drop(plugins);
+    drop(current);
     if state.sync_schedule_active.load(Ordering::SeqCst) {
         schedule_next_sync(&state)?;
     }
     state.logger.set_level(log_level);
+    if enable_auto_download {
+        start_download_worker(app);
+    } else {
+        let _ = state.download_signal.send(DownloadSignal::Wake);
+    }
     log::info!("Settings saved; log_level={}", config.log_level);
     Ok(config)
 }
@@ -1494,13 +1555,16 @@ fn add_sync_items_to_tasks(
         .tasks
         .lock()
         .map_err(|_| AppError::Message("Task lock poisoned".into()))?;
+    let original_len = tasks.len();
+    let mut updated_videos = Vec::new();
     for video in items {
-        if let Some(task) = tasks.iter_mut().find(|task| {
+        if let Some((index, task)) = tasks.iter_mut().enumerate().find(|(_, task)| {
             task.video.plugin_id == plugin.id
                 && task.video.source_id == source.id
                 && task.video.url == video.url
         }) {
-            task.video = video.clone();
+            let previous = std::mem::replace(&mut task.video, video.clone());
+            updated_videos.push((index, previous));
             log::debug!(
                 "Existing task retained: task={} plugin={} source={} status={:?}",
                 task.id,
@@ -1518,16 +1582,21 @@ fn add_sync_items_to_tasks(
             });
         }
     }
-    let task_snapshot = tasks.clone();
-    drop(tasks);
-    save_source_tasks_for_source(
+    if let Err(error) = save_source_tasks_for_source(
         Path::new(&download_dir),
         &plugin.id,
         &plugin.site,
         &source.id,
         &source.name,
-        &task_snapshot,
-    )
+        &tasks,
+    ) {
+        for (index, previous) in updated_videos.into_iter().rev() {
+            tasks[index].video = previous;
+        }
+        tasks.truncate(original_len);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn sync_all(state: &AppState) -> Result<Vec<SyncResult>, AppError> {
@@ -1604,60 +1673,194 @@ fn sync_all(state: &AppState) -> Result<Vec<SyncResult>, AppError> {
     Ok(results)
 }
 
-fn start_download_worker(app: AppHandle) {
-    let state = app.state::<AppState>();
-    if state
-        .worker_running
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
+type DownloadHistory = BTreeMap<String, Vec<u64>>;
+
+enum DownloadSignal {
+    Start,
+    Wake,
+}
+
+enum DownloadSelection {
+    Ready(usize, String),
+    Waiting(Option<u64>),
+    Empty,
+}
+
+fn task_site(task: &DownloadTask) -> String {
+    let site = normalize_site(&task.video.site);
+    if site.is_empty() {
+        normalize_site(&task.video.plugin_id)
+    } else {
+        site
     }
-    thread::spawn(move || {
-        loop {
-            let next_id = app.state::<AppState>().tasks.lock().ok().and_then(|tasks| {
-                tasks
-                    .iter()
-                    .find(|task| matches!(task.status, TaskStatus::Queued))
-                    .map(|task| task.id.clone())
-            });
-            let Some(task_id) = next_id else {
-                app.state::<AppState>()
-                    .worker_running
-                    .store(false, Ordering::SeqCst);
-                let queued = app
-                    .state::<AppState>()
-                    .tasks
-                    .lock()
-                    .map(|tasks| {
-                        tasks
-                            .iter()
-                            .any(|task| matches!(task.status, TaskStatus::Queued))
-                    })
-                    .unwrap_or(false);
-                if queued
-                    && app
-                        .state::<AppState>()
-                        .worker_running
-                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                {
+}
+
+fn select_download(
+    tasks: &[DownloadTask],
+    limits: &BTreeMap<String, SiteDownloadLimits>,
+    history: &DownloadHistory,
+    now: u64,
+) -> DownloadSelection {
+    let mut active = HashMap::new();
+    for task in tasks
+        .iter()
+        .filter(|task| matches!(task.status, TaskStatus::Downloading))
+    {
+        *active.entry(task_site(task)).or_insert(0) += 1;
+    }
+
+    let mut pending = !active.is_empty();
+    let mut next_start = None;
+    for (index, task) in tasks.iter().enumerate() {
+        if !matches!(task.status, TaskStatus::Queued) {
+            continue;
+        }
+        pending = true;
+        let site = task_site(task);
+        let limit = limits.get(&site).copied().unwrap_or_default();
+        if active.get(&site).copied().unwrap_or(0) >= limit.concurrent.max(1) as usize {
+            continue;
+        }
+        if limit.per_hour > 0 {
+            let starts = history.get(&site).map(Vec::as_slice).unwrap_or_default();
+            if let Some(position) = starts.len().checked_sub(limit.per_hour as usize) {
+                let available_at = starts[position].saturating_add(DOWNLOAD_WINDOW_MS);
+                if available_at > now {
+                    let delay = available_at - now;
+                    next_start = Some(next_start.map_or(delay, |next: u64| next.min(delay)));
                     continue;
                 }
-                break;
-            };
-            if let Err(error) = download_task(&app.state::<AppState>(), &task_id) {
-                log::error!("Download worker error: task={}", task_id);
-                mark_task_failed(&app.state::<AppState>(), &task_id, &error);
-            }
-            if let Ok(tasks) = app.state::<AppState>().tasks.lock() {
-                let _ = app.emit("tasks-changed", tasks.clone());
             }
         }
-        app.state::<AppState>()
-            .worker_running
-            .store(false, Ordering::SeqCst);
+        return DownloadSelection::Ready(index, site);
+    }
+    if pending {
+        DownloadSelection::Waiting(next_start)
+    } else {
+        DownloadSelection::Empty
+    }
+}
+
+fn load_download_history(path: &Path) -> Result<DownloadHistory, AppError> {
+    match fs::read(path) {
+        Ok(data) => {
+            let mut history: DownloadHistory = serde_json::from_slice(&data)?;
+            for starts in history.values_mut() {
+                starts.sort_unstable();
+            }
+            Ok(history)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn dispatch_download(
+    app: &AppHandle,
+    history_path: &Path,
+    history: &mut DownloadHistory,
+) -> Result<DownloadSelection, AppError> {
+    let state = app.state::<AppState>();
+    let config = state
+        .config
+        .lock()
+        .map_err(|_| AppError::Message("Config lock poisoned".into()))?;
+    let mut tasks = state
+        .tasks
+        .lock()
+        .map_err(|_| AppError::Message("Task lock poisoned".into()))?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let selection = select_download(&tasks, &config.site_download_limits, history, now);
+    let DownloadSelection::Ready(index, ref site) = selection else {
+        return Ok(selection);
+    };
+
+    let mut updated_history = history.clone();
+    updated_history.retain(|_, starts| {
+        starts.retain(|start| start.saturating_add(DOWNLOAD_WINDOW_MS) > now);
+        !starts.is_empty()
     });
+    let starts = updated_history.entry(site.clone()).or_default();
+    let position = starts.partition_point(|start| *start <= now);
+    starts.insert(position, now);
+    write_atomically(history_path, serde_json::to_vec(&updated_history)?)?;
+    *history = updated_history;
+
+    let task = &mut tasks[index];
+    task.status = TaskStatus::Downloading;
+    task.error = None;
+    let task = task.clone();
+    let config_snapshot = config.clone();
+    drop(config);
+    let _ = app.emit("tasks-changed", &*tasks);
+    drop(tasks);
+
+    let download_app = app.clone();
+    thread::spawn(move || {
+        let state = download_app.state::<AppState>();
+        if let Err(error) = download_task(&state, &config_snapshot, &task) {
+            log::error!("Download worker error: task={} error={}", task.id, error);
+            mark_task_failed(&state, &config_snapshot, &task.id, &error);
+        }
+        if let Ok(tasks) = state.tasks.lock() {
+            let _ = download_app.emit("tasks-changed", &*tasks);
+        }
+        let _ = state.download_signal.send(DownloadSignal::Wake);
+    });
+    Ok(selection)
+}
+
+fn download_scheduler(app: AppHandle, signals: Receiver<DownloadSignal>) {
+    thread::spawn(move || {
+        let path = app
+            .state::<AppState>()
+            .app_data_dir
+            .join(DOWNLOAD_HISTORY_FILE);
+        let mut history = None;
+        let mut active = false;
+        loop {
+            let mut wait = None;
+            if active {
+                let result = (|| {
+                    let history = match &mut history {
+                        Some(history) => history,
+                        empty => empty.insert(load_download_history(&path)?),
+                    };
+                    dispatch_download(&app, &path, history)
+                })();
+                match result {
+                    Ok(DownloadSelection::Ready(..)) => continue,
+                    Ok(DownloadSelection::Waiting(milliseconds)) => {
+                        wait = milliseconds.map(Duration::from_millis);
+                    }
+                    Ok(DownloadSelection::Empty) => active = false,
+                    Err(error) => {
+                        log::error!("Unable to dispatch downloads: {}", error);
+                        wait = Some(Duration::from_secs(10));
+                    }
+                }
+            }
+            let signal = match wait {
+                Some(duration) => signals.recv_timeout(duration),
+                None => signals.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match signal {
+                Ok(DownloadSignal::Start) => active = true,
+                Ok(DownloadSignal::Wake) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+}
+
+fn start_download_worker(app: AppHandle) {
+    let _ = app
+        .state::<AppState>()
+        .download_signal
+        .send(DownloadSignal::Start);
 }
 
 #[tauri::command]
@@ -1751,9 +1954,12 @@ fn enqueue_download(
         .lock()
         .map_err(|_| AppError::Message("Task lock poisoned".into()))?;
     tasks.push(task.clone());
-    let task_snapshot = tasks.clone();
+    if let Err(error) = save_source_tasks(Path::new(&config.download_dir), &task, &tasks) {
+        tasks.pop();
+        return Err(error);
+    }
     drop(tasks);
-    save_source_tasks(Path::new(&config.download_dir), &task, &task_snapshot)?;
+    let _ = state.download_signal.send(DownloadSignal::Wake);
     Ok(task)
 }
 
@@ -1786,52 +1992,48 @@ fn cancel_download(
         .lock()
         .map_err(|_| AppError::Message("Config lock poisoned".into()))?
         .clone();
-    let mut persist = None;
     let task = {
         let mut tasks = state
             .tasks
             .lock()
             .map_err(|_| AppError::Message("Task lock poisoned".into()))?;
-        let task_copy = {
-            let task = tasks
-                .iter_mut()
-                .find(|task| task.id == task_id)
-                .ok_or_else(|| AppError::Message("Task not found".into()))?;
-            match task.status {
-                TaskStatus::Queued => {
-                    task.status = TaskStatus::Canceled;
-                    task.error = None;
-                    task.force_overwrite = false;
+        let index = tasks
+            .iter()
+            .position(|task| task.id == task_id)
+            .ok_or_else(|| AppError::Message("Task not found".into()))?;
+        match tasks[index].status {
+            TaskStatus::Queued => {
+                let previous = tasks[index].clone();
+                let task = &mut tasks[index];
+                task.status = TaskStatus::Canceled;
+                task.error = None;
+                task.force_overwrite = false;
+                if let Err(error) =
+                    save_source_tasks(Path::new(&config.download_dir), &tasks[index], &tasks)
+                {
+                    tasks[index] = previous;
+                    return Err(error);
                 }
-                TaskStatus::Downloading => {
-                    state
-                        .cancel_requested
-                        .lock()
-                        .map_err(|_| AppError::Message("Cancellation lock poisoned".into()))?
-                        .insert(task_id.clone());
-                }
-                TaskStatus::Completed | TaskStatus::Canceled | TaskStatus::Failed => {
-                    return Err(AppError::Message(
-                        "Only queued or downloading tasks can be canceled".into(),
-                    ));
-                }
+                log::info!("Queued download canceled: task={}", task_id);
             }
-            task.clone()
-        };
-        if matches!(task_copy.status, TaskStatus::Canceled) {
-            persist = Some((task_copy.clone(), tasks.clone()));
+            TaskStatus::Downloading => {
+                state
+                    .cancel_requested
+                    .lock()
+                    .map_err(|_| AppError::Message("Cancellation lock poisoned".into()))?
+                    .insert(task_id.clone());
+                log::info!("Cancellation requested: task={}", task_id);
+            }
+            TaskStatus::Completed | TaskStatus::Canceled | TaskStatus::Failed => {
+                return Err(AppError::Message(
+                    "Only queued or downloading tasks can be canceled".into(),
+                ));
+            }
         }
-        task_copy
+        let _ = app.emit("tasks-changed", &*tasks);
+        tasks[index].clone()
     };
-    if let Some((task, tasks)) = persist {
-        save_source_tasks(Path::new(&config.download_dir), &task, &tasks)?;
-        log::info!("Queued download canceled: task={}", task_id);
-    } else {
-        log::info!("Cancellation requested: task={}", task_id);
-    }
-    if let Ok(tasks) = state.tasks.lock() {
-        let _ = app.emit("tasks-changed", tasks.clone());
-    }
+    let _ = state.download_signal.send(DownloadSignal::Wake);
     Ok(task)
 }
 
@@ -1846,27 +2048,33 @@ fn redownload_download(
         .lock()
         .map_err(|_| AppError::Message("Config lock poisoned".into()))?
         .clone();
-    let (task, tasks) = {
+    let task = {
         let mut tasks = state
             .tasks
             .lock()
             .map_err(|_| AppError::Message("Task lock poisoned".into()))?;
-        let task = tasks
-            .iter_mut()
-            .find(|task| task.id == task_id)
+        let index = tasks
+            .iter()
+            .position(|task| task.id == task_id)
             .ok_or_else(|| AppError::Message("Task not found".into()))?;
+        let task = &mut tasks[index];
         if matches!(task.status, TaskStatus::Downloading) {
             return Err(AppError::Message(
                 "A downloading task must be canceled before it can be downloaded again".into(),
             ));
         }
+        let previous = task.clone();
         task.status = TaskStatus::Queued;
         task.error = None;
         task.force_overwrite = true;
-        (task.clone(), tasks.clone())
+        let task = task.clone();
+        if let Err(error) = save_source_tasks(Path::new(&config.download_dir), &task, &tasks) {
+            tasks[index] = previous;
+            return Err(error);
+        }
+        clear_cancel_request(&state, &task_id)?;
+        task
     };
-    clear_cancel_request(&state, &task_id)?;
-    save_source_tasks(Path::new(&config.download_dir), &task, &tasks)?;
     log::info!("Download queued again: task={}", task_id);
     start_download_worker(app);
     Ok(task)
@@ -2028,7 +2236,7 @@ fn write_cookie_file(path: &Path, cookies: &[CookieRecord]) -> Result<(), AppErr
         .parent()
         .ok_or_else(|| AppError::Message("Invalid cookie file path".into()))?;
     fs::create_dir_all(parent)?;
-    fs::write(path, netscape_cookie_text(cookies))?;
+    write_atomically(path, netscape_cookie_text(cookies))?;
     Ok(())
 }
 
@@ -2249,7 +2457,10 @@ async fn import_bilibili_favorites(
     persist_plugin(&app.state::<AppState>(), updated)
 }
 
-fn initialise_state(app: &tauri::App) -> Result<AppState, AppError> {
+fn initialise_state(
+    app: &tauri::App,
+    download_signal: Sender<DownloadSignal>,
+) -> Result<AppState, AppError> {
     let app_data_dir = app
         .path()
         .app_data_dir()
@@ -2290,7 +2501,7 @@ fn initialise_state(app: &tauri::App) -> Result<AppState, AppError> {
         config: Mutex::new(config),
         plugins: Mutex::new(plugins),
         tasks: Mutex::new(tasks),
-        worker_running: AtomicBool::new(false),
+        download_signal,
         sync_schedule_active: AtomicBool::new(false),
         next_sync_at: Mutex::new(None),
         cancel_requested: Mutex::new(HashSet::new()),
@@ -2362,9 +2573,11 @@ fn scheduler(app: AppHandle) {
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            let state = initialise_state(app)?;
+            let (download_signal, signals) = mpsc::channel();
+            let state = initialise_state(app, download_signal)?;
             app.manage(state);
             log::info!("FavFetch started");
+            download_scheduler(app.handle().clone(), signals);
             scheduler(app.handle().clone());
             let sync_on_start = app
                 .state::<AppState>()
@@ -2581,6 +2794,78 @@ mod tests {
         assert!(validate_config(&config).is_err());
         config.api_rate_limit_ms = 3_600_000;
         assert!(validate_config(&config).is_ok());
+    }
+
+    fn queue_task(site: &str, source: &str, status: TaskStatus) -> DownloadTask {
+        DownloadTask {
+            id: source.into(),
+            video: VideoItem {
+                id: source.into(),
+                title: source.into(),
+                url: format!("https://{site}/{source}"),
+                plugin_id: source.into(),
+                site: site.into(),
+                source_id: source.into(),
+                source_name: source.into(),
+            },
+            status,
+            error: None,
+            force_overwrite: false,
+        }
+    }
+
+    #[test]
+    fn site_concurrency_is_shared_by_sources_and_independent_between_sites() {
+        let config: AppConfig = serde_json::from_str(r#"{"auto_download":false}"#).unwrap();
+        let tasks = [
+            queue_task("Example.com.", "likes", TaskStatus::Downloading),
+            queue_task("example.com", "favorites", TaskStatus::Queued),
+            queue_task("other.com", "watch-later", TaskStatus::Queued),
+        ];
+        assert!(matches!(
+            select_download(&tasks, &config.site_download_limits, &BTreeMap::new(), 0),
+            DownloadSelection::Ready(2, site) if site == "other.com"
+        ));
+
+        let limit = SiteDownloadLimits {
+            concurrent: 2,
+            per_hour: 0,
+        };
+        let limits = BTreeMap::from([("example.com".into(), limit)]);
+        assert!(matches!(
+            select_download(&tasks, &limits, &BTreeMap::new(), 0),
+            DownloadSelection::Ready(1, site) if site == "example.com"
+        ));
+    }
+
+    #[test]
+    fn hourly_limit_recovers_after_restart_and_uses_a_rolling_window() {
+        let root = std::env::temp_dir().join(format!("favfetch-quota-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(DOWNLOAD_HISTORY_FILE);
+        write_atomically(&path, br#"{"example.com":[2000]}"#).unwrap();
+        write_atomically(&path, br#"{"example.com":[2000,3000,1000]}"#).unwrap();
+        let history = load_download_history(&path).unwrap();
+        fs::remove_dir_all(root).unwrap();
+
+        let tasks = [queue_task("example.com", "favorites", TaskStatus::Queued)];
+        let limit = SiteDownloadLimits {
+            concurrent: 4,
+            per_hour: 2,
+        };
+        let limits = BTreeMap::from([("example.com".into(), limit)]);
+        assert!(matches!(
+            select_download(&tasks, &limits, &history, 2000 + DOWNLOAD_WINDOW_MS - 1),
+            DownloadSelection::Waiting(Some(1))
+        ));
+        assert!(matches!(
+            select_download(&tasks, &limits, &history, 2000 + DOWNLOAD_WINDOW_MS),
+            DownloadSelection::Ready(0, _)
+        ));
+        assert!(matches!(
+            select_download(&tasks, &BTreeMap::new(), &history, 3000),
+            DownloadSelection::Ready(0, _)
+        ));
     }
 
     #[test]

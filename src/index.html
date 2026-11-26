@@ -57,10 +57,20 @@
             <div class="stat"><span class="stat-label" data-i18n="completed">已完成</span><strong id="completed-count">0</strong><span class="stat-caption" data-i18n="completedCaption">已保存到本地</span></div>
             <div class="stat"><span class="stat-label" data-i18n="enabledSites">已启用站点</span><strong id="site-count">0</strong><span class="stat-caption" data-i18n="enabledSitesCaption">正在监控收藏</span></div>
           </div>
-          <div class="section-heading"><div><h3 data-i18n="downloadQueue">下载队列</h3><p class="muted" data-i18n="queueSubtitle">同步后，新视频会显示在这里。</p></div><button class="text-button" id="refresh-tasks"><span>↻</span><span data-i18n="refresh">刷新</span></button></div>
+          <div class="section-heading queue-heading"><h3 data-i18n="downloadQueue">下载队列</h3><button class="text-button" id="refresh-tasks"><span>↻</span><span data-i18n="refresh">刷新</span></button></div>
           <div class="task-toolbar"><label class="task-search"><span class="sr-only">Search</span><input id="task-search" type="search" placeholder="搜索标题、地址或收藏夹" /></label><label><span class="sr-only">Status</span><select id="task-status-filter"><option value="all" data-i18n="allStatuses">全部状态</option><option value="queued" data-i18n="queuedStatus">待下载</option><option value="downloading" data-i18n="downloading">下载中</option><option value="completed" data-i18n="completedStatus">已完成</option><option value="canceled" data-i18n="canceled">已取消</option><option value="failed" data-i18n="failed">失败</option></select></label><label><span class="sr-only">Page size</span><select id="task-page-size"><option value="25">25</option><option value="50" selected>50</option><option value="100">100</option></select></label></div>
-          <div id="task-list" class="task-list"></div>
-          <div class="task-pagination"><button class="secondary-button" id="task-prev"><span>←</span><span data-i18n="previous">上一页</span></button><span id="task-page-info" class="muted"></span><button class="secondary-button" id="task-next"><span data-i18n="next">下一页</span><span>→</span></button></div>
+          <div id="task-empty" class="empty-state" hidden></div>
+          <div id="task-browser" class="task-browser" hidden>
+            <nav id="task-folders" class="task-folders" aria-labelledby="task-folders-heading">
+              <h4 id="task-folders-heading" data-i18n="sources">收藏来源</h4>
+              <ul id="task-sites"></ul>
+            </nav>
+            <section class="task-results" aria-labelledby="task-location">
+              <h4 id="task-location"></h4>
+              <div id="task-list" class="task-list"></div>
+              <div class="task-pagination"><button class="secondary-button" id="task-prev"><span>←</span><span data-i18n="previous">上一页</span></button><span id="task-page-info" class="muted"></span><button class="secondary-button" id="task-next"><span data-i18n="next">下一页</span><span>→</span></button></div>
+            </section>
+          </div>
           <div id="sync-message" class="message" hidden></div>
         </section>
 
@@ -82,6 +92,14 @@
             <label class="check-row"><input id="auto-download" type="checkbox" /><span><strong data-i18n="autoDownload">自动下载新收藏</strong><small data-i18n="autoDownloadHelp">同步发现新视频后立即在后台下载。</small></span></label>
             <label><span data-i18n="apiRateLimit">网站 API 请求间隔（毫秒）</span><input id="api-rate-limit" type="number" min="0" max="3600000" step="100" /><small data-i18n="apiRateLimitHelp">控制网站请求之间的最短等待时间，0 表示不额外等待。</small></label>
             <label><span data-i18n="downloadRateLimit">视频下载限速（KB/s）</span><input id="download-rate-limit" type="number" min="0" step="1" /><small data-i18n="downloadRateLimitHelp">限制 yt-dlp 下载速度，0 表示不限速。</small></label>
+            <fieldset class="site-download-settings">
+              <legend data-i18n="siteDownloadLimits">站点下载限制</legend>
+              <table>
+                <thead><tr><th scope="col" data-i18n="collectionLevel">网站</th><th scope="col" data-i18n="parallelDownloads">并行下载数</th><th scope="col" data-i18n="hourlyDownloads">每小时视频数</th></tr></thead>
+                <tbody id="site-download-limits"></tbody>
+              </table>
+              <small data-i18n="siteDownloadLimitsHelp">同一站点的所有来源共享限制。默认同时下载 1 个视频，每小时 0 表示不限。达到小时上限后，任务会排队等待。</small>
+            </fieldset>
             <label><span data-i18n="logLevel">日志等级</span><select id="log-level"><option value="error" data-i18n="logError">错误</option><option value="warn" data-i18n="logWarn">警告</option><option value="info" selected data-i18n="logInfo">信息</option><option value="debug" data-i18n="logDebug">调试</option><option value="trace" data-i18n="logTrace">跟踪</option><option value="off" data-i18n="logOff">关闭</option></select><small data-i18n="logLevelHelp">日志保存在应用数据目录的 logs/favfetch.log。</small></label>
             <label><span data-i18n="ytPath">yt-dlp 命令</span><input id="yt-path" type="text" placeholder="yt-dlp" /></label>
             <div class="form-actions"><button type="submit" class="primary-button"><span>✓</span><span data-i18n="save">保存设置</span></button><span id="save-message" class="muted"></span></div>

@@ -1,0 +1,69 @@
+name: Release Windows installers
+
+on:
+  push:
+    tags:
+      - 'releases/v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  release-windows:
+    if: ${{ !github.event.deleted }}
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Check release version
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring('releases/v'.Length)
+          $appVersion = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $packageVersion = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $metadata = cargo metadata --locked --no-deps --format-version 1 --manifest-path src-tauri/Cargo.toml | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cargoVersion = ($metadata.packages | Where-Object { $_.name -eq 'favfetch' }).version
+          if ($version -cne $appVersion -or $version -cne $packageVersion -or $version -cne $cargoVersion) {
+            throw "Tag version $version does not match Tauri ($appVersion), npm ($packageVersion) and Cargo ($cargoVersion)."
+          }
+
+      - run: npm ci
+      - run: npm run check:frontend
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - run: npm run build -- --bundles msi,nsis -- --locked
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring('releases/v'.Length)
+          $installers = @(
+            "src-tauri/target/release/bundle/msi/FavFetch_${version}_x64_en-US.msi"
+            "src-tauri/target/release/bundle/nsis/FavFetch_${version}_x64-setup.exe"
+          )
+          foreach ($installer in $installers) {
+            if (!(Test-Path -LiteralPath $installer -PathType Leaf)) { throw "Missing installer: $installer" }
+          }
+
+          $status = gh release view $tag --json isDraft --jq .isDraft 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --verify-tag --generate-notes --title "FavFetch v$version" --draft
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } elseif ($status -eq 'false') {
+            exit 0
+          }
+
+          gh release upload $tag --clobber @installers
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release edit $tag --draft=false

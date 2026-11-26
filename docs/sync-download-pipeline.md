@@ -17,7 +17,7 @@ FavFetch 的同步和下载是两个阶段：
 4. 新条目进入 `queued`，下载 worker 再把每个视频 URL 单独提交给 yt-dlp。
 5. 任务状态和视频文件位于同一个“网站/收藏夹”末端目录。
 6. 已完成、已取消和失败任务不会被下一次同步自动重新激活；用户必须显式点击“重新下载”。
-7. 下载 worker 同时只运行一个 yt-dlp 下载进程。yt-dlp 进程在 Windows 上以 `CREATE_NO_WINDOW` 创建，因此不会出现黑色控制台窗口。
+7. 同一站点的所有来源共享并行数和每小时额度。yt-dlp 进程在 Windows 上以 `CREATE_NO_WINDOW` 创建，因此不会出现黑色控制台窗口。
 
 总体关系如下：
 
@@ -33,7 +33,7 @@ flowchart TD
     G --> I[来源目录/tasks.json]
     H --> I
     I --> J{auto_download 或用户操作}
-    J --> K[单下载 worker]
+    J --> K[按站点限制调度下载]
     K --> L[隐藏 yt-dlp 下载进程]
     L --> M[网站/收藏夹/视频文件]
     L --> N[completed / failed / canceled]
@@ -58,6 +58,7 @@ flowchart TD
 | `sync_on_start` | 是否在启动后执行一次同步；默认 `false`。首次启动同步成功后才激活定时同步。 |
 | `api_rate_limit_ms` | 网站 API 请求之间的最短等待毫秒数；默认 `1000`，最大 `3600000`。 |
 | `download_rate_limit_kbps` | 视频下载速度上限，单位 KB/s；`0` 表示不限速。 |
+| `site_download_limits` | 按站点域名保存 `concurrent`（默认 `1`）和 `per_hour`（默认 `0`，表示不限）。 |
 | `enabled_plugins` | 已启用插件 ID。 |
 
 插件中的 `proxy` 只是开关：
@@ -151,6 +152,7 @@ D:\Videos\FavFetch\
 ```text
 <app_data_dir>/
 ├── config.json
+├── download-starts.json
 ├── plugins/
 │   └── <plugin-id>.json
 ├── cookies/
@@ -220,7 +222,7 @@ sequenceDiagram
 
 ```text
 <yt-dlp> \
-  [--cookies <app_data_dir>/cookies/<plugin_id>.txt] \
+  [--cookies <Cookie 临时副本>] \
   [--proxy <settings.proxy>] \
   --no-flat-playlist \
   --ignore-errors \
@@ -247,7 +249,7 @@ yt-dlp 使用 `--no-flat-playlist` 完整解析收藏夹中的每个视频，再
 
 ```powershell
 & "yt-dlp" `
-  "--cookies" "<app_data_dir>\cookies\bilibili.txt" `
+  "--cookies" "<Cookie 临时副本>" `
   "--proxy" "http://127.0.0.1:7890" `
   "--sleep-requests" "1.000" `
   "--no-flat-playlist" `
@@ -287,7 +289,7 @@ https://space.bilibili.com/<mid>/favlist?fid=<list[].id>
   -> 解析为 100 个 VideoItem
   -> 读取该收藏夹目录/tasks.json
   -> 不存在的 URL 创建 queued
-  -> auto_download=true 时进入串行 worker
+  -> auto_download=true 时按站点限制开始下载
 ```
 
 没有“只取同步之后新增内容”的默认游标。因此首次同步可能处理全部历史视频。
@@ -336,22 +338,14 @@ stateDiagram-v2
 
 ### 7.1 worker 和并发
 
-`worker_running: AtomicBool` 保证同一时间只有一个下载 worker：
+调度器按队列顺序选择未达到限制的站点任务，将任务标为 `downloading`，再为每个任务启动一个 yt-dlp 进程。进程退出后保存最终状态、发出 `tasks-changed` 并释放站点并行名额。单个 yt-dlp 进程的分片并发使用 yt-dlp 默认值。
 
-1. worker 查找第一个 `queued` 任务。
-2. 先把任务写成 `downloading` 并保存。
-3. 启动一个 yt-dlp 下载进程。
-4. 进程结束后写入最终状态，发送 `tasks-changed`。
-5. 继续处理下一个 `queued` 任务。
-
-所以应用层的下载并发为 1：多个视频不会同时启动多个 yt-dlp 下载进程。应用没有传递 `--concurrent-fragments`，单个 yt-dlp 进程内部的分片行为使用 yt-dlp 默认值。
-
-同步来源之间也是顺序执行的，但同步进程和下载 worker 之间没有全局互斥锁，二者可能同时存在：
+每小时额度统计此前 60 分钟内启动的下载尝试，包含手动下载、重新下载、失败和取消的尝试。记录保存在应用数据目录的 `download-starts.json`，重启后继续生效。达到上限的任务保持 `queued`，额度释放后调度器会继续处理。
 
 | 范围 | 行为 |
 | --- | --- |
 | 一个同步调用中的多个来源 | 顺序执行。 |
-| 多个下载任务 | 一个 worker，一个下载进程，顺序执行。 |
+| 多个下载任务 | 同站点所有来源共享限制。其他站点独立调度。 |
 | 同步与下载 | 可以重叠。 |
 
 ### 7.2 下载前的目录和输出模板
@@ -374,7 +368,7 @@ stateDiagram-v2
 
 ```text
 <yt-dlp> \
-  [--cookies <app_data_dir>/cookies/<plugin_id>.txt] \
+  [--cookies <Cookie 临时副本>] \
   [--proxy <settings.proxy>] \
   [--limit-rate <download_rate_limit_kbps>K] \
   --print before_dl:%(title)s \
@@ -395,13 +389,13 @@ stateDiagram-v2
 --limit-rate <download_rate_limit_kbps>K
 ```
 
-例如设置为 `2048` 时，实际参数是 `--limit-rate 2048K`；设置为 `0` 时完全省略该参数。这个限制作用于每个串行下载进程。
+例如设置为 `2048` 时，实际参数是 `--limit-rate 2048K`；设置为 `0` 时完全省略该参数。这个限制分别作用于每个下载进程。
 
 以 Bilibili 视频为例，实际等价命令为：
 
 ```powershell
 & "yt-dlp" `
-  "--cookies" "<app_data_dir>\cookies\bilibili.txt" `
+  "--cookies" "<Cookie 临时副本>" `
   "--proxy" "http://127.0.0.1:7890" `
   "--limit-rate" "2048K" `
   "--print" "before_dl:%(title)s" `
@@ -414,7 +408,7 @@ stateDiagram-v2
 
 ```powershell
 & "yt-dlp" `
-  "--cookies" "<app_data_dir>\cookies\bilibili.txt" `
+  "--cookies" "<Cookie 临时副本>" `
   "--proxy" "http://127.0.0.1:7890" `
   "--limit-rate" "2048K" `
   "--print" "before_dl:%(title)s" `
@@ -434,7 +428,7 @@ stateDiagram-v2
 <app_data_dir>/cookies/<plugin_id>.txt
 ```
 
-这个文件是通过登录 WebView 导出的 Netscape Cookie 文件，下载命令用 `--cookies` 传入。没有 `login_url` 的插件不会自动加入 `--cookies`。
+这个 Netscape Cookie 文件由登录 WebView 导出。每个同步或下载进程通过 `--cookies` 使用自己的临时副本，进程结束后删除副本。`login_url` 为空的插件直接运行 yt-dlp。
 
 插件允许使用代理时，下载和发现命令都加入设置页的全局代理：
 
@@ -479,15 +473,7 @@ command.creation_flags(0x08000000);
 
 ### 8.1 层级显示
 
-前端在视频级分页后，以以下三层结构渲染当前页：
-
-```text
-网站
-└── 收藏夹来源
-    └── 视频任务
-```
-
-列表使用真正的 `ul/li` 树结构：网站是一级 `treeitem`，收藏夹是该网站下的二级 `treeitem`，视频任务是收藏夹下的叶子节点。网站和收藏夹节点各自有父节点展开按钮，子节点通过嵌套列表、左边界和逐级缩进显示；不是把网站、收藏夹和视频放在同一个列表后再做视觉分组。网站/收藏夹计数只统计当前页中的视频。
+左侧目录按「网站 → 收藏夹来源」分层，可展开或收起每个网站。点选来源后，右侧显示该来源的视频任务。搜索和状态筛选作用于整个队列，目录计数显示各网站和来源的匹配数。
 
 视频标题优先显示同步得到的 `title`；历史数据中的 `NA`、`N/A` 或 ID 会在启动时尝试从已下载文件名恢复，也会在下一次同步或下载成功后由后端刷新。
 
@@ -498,7 +484,7 @@ command.creation_flags(0x08000000);
 - 默认每页 50 个视频，可切换 25 或 100。
 - 支持标题、URL、视频 ID、站点和收藏夹搜索。
 - 支持按 `queued`、`downloading`、`completed`、`canceled`、`failed` 筛选。
-- 先过滤和分页，再按网站/收藏夹嵌套，只渲染当前页。
+- 先过滤并按网站和来源分组，再对当前来源分页。
 - 页面切换不会改变任务状态；下载进度通过 `tasks-changed` 事件刷新。
 - 当搜索或状态筛选变化时回到第一页；没有匹配项时显示空结果状态。
 
@@ -508,7 +494,7 @@ command.creation_flags(0x08000000);
 
 | UI 操作 | Tauri command | 后端行为 |
 | --- | --- | --- |
-| 下载排队任务 | `start_download` | 启动单下载 worker；任务仍使用已有记录。 |
+| 下载排队任务 | `start_download` | 启动队列调度，按站点限制开始下载。 |
 | 取消排队/下载任务 | `cancel_download` | 排队任务立即变为 `canceled`；运行中任务终止子进程。 |
 | 已完成/已取消/失败重新下载 | `redownload_download` | 变为 `queued`，设置 `--force-overwrites`，启动 worker。 |
 
@@ -631,4 +617,4 @@ npm run build
 8. 默认配置启动时确认不访问网站；点击“立即同步”后确认倒计时出现，修改间隔后确认下一次时间重新计算。
 9. 打开 `sync_on_start`，重启后确认后台完成一次同步并激活倒计时。
 10. 设置 API 间隔和下载限速，确认发现命令含 `--sleep-requests`，下载命令含 `--limit-rate`。
-11. 造出超过一页的任务，验证搜索、状态筛选、网站→收藏夹→视频嵌套和分页不会一次渲染全部视频。
+11. 给同一站点的两个来源分别添加超过一页的任务，验证目录可同时看到两个来源，切换来源、搜索和筛选后只渲染当前来源的一页视频。

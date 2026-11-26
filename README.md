@@ -46,6 +46,20 @@ npm run version:bump -- current
 
 Use `--build` to run `npm run build` after updating the version. `--no-build` explicitly skips the build. The legacy `--set`, `--major`, `--minor`, and `--patch` forms remain supported.
 
+## GitHub Releases
+
+Push a `releases/vMAJOR.MINOR.PATCH` tag from a commit with the matching application version and the [release workflow](.github/workflows/release.yml). GitHub Actions tests the app, builds the Windows x64 MSI and NSIS installers, then publishes them in a GitHub Release with generated notes.
+
+```bash
+npm run version:bump -- 0.1.6
+git add package.json package-lock.json src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json
+git commit -m "Release v0.1.6"
+git tag -a releases/v0.1.6 -m "FavFetch v0.1.6"
+git push origin refs/tags/releases/v0.1.6
+```
+
+## Site plugins
+
 Custom plugins are schema v2 JSON files in the app data directory's `plugins` folder:
 
 ```json
